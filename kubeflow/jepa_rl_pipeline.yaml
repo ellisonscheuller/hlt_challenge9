@@ -1,0 +1,175 @@
+# PIPELINE DEFINITION
+# Name: jepa-rl-training-pipeline
+# Description: Pretraining + RL posttraining
+# Inputs:
+#    data_path: str
+components:
+  comp-importer:
+    executorLabel: exec-importer
+    inputDefinitions:
+      parameters:
+        uri:
+          parameterType: STRING
+    outputDefinitions:
+      artifacts:
+        artifact:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+  comp-posttrain-step:
+    executorLabel: exec-posttrain-step
+    inputDefinitions:
+      artifacts:
+        data:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+        encoder_in:
+          artifactType:
+            schemaTitle: system.Model
+            schemaVersion: 0.0.1
+  comp-pretrain-step:
+    executorLabel: exec-pretrain-step
+    inputDefinitions:
+      artifacts:
+        data:
+          artifactType:
+            schemaTitle: system.Dataset
+            schemaVersion: 0.0.1
+    outputDefinitions:
+      artifacts:
+        encoder_out:
+          artifactType:
+            schemaTitle: system.Model
+            schemaVersion: 0.0.1
+deploymentSpec:
+  executors:
+    exec-importer:
+      importer:
+        artifactUri:
+          constant: /eos/project/c/cms-l1ml/PhaseII-repr-learning/artifacts
+        reimport: true
+        typeSchema:
+          schemaTitle: system.Dataset
+          schemaVersion: 0.0.1
+    exec-posttrain-step:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - posttrain_step
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'kfp==2.9.0'\
+          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"' && \"\
+          $0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef posttrain_step(data: Input[Dataset], encoder_in: Input[Model]):\n\
+          \    from post_training import main as posttrain_main\n\n    posttrain_main(data_path=data.path,\
+          \ encoder_path=encoder_in.path)\n\n"
+        image: gitlab-registry.cern.ch/cms-phase2-repr-learning/phase2-samples:latest
+    exec-pretrain-step:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - pretrain_step
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'kfp==2.9.0'\
+          \ '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"3.9\"' && \"\
+          $0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef pretrain_step(data: Input[Dataset], encoder_out: Output[Model]):\n\
+          \    import torch\n    import os\n    from train import main as train_main\n\
+          \n    output_path = os.path.join(encoder_out.path, \"encoder_epoch_400.pt\"\
+          )\n    train_main(data_path=data.path)\n    torch.save(torch.load(\"checkpoints/encoder_epoch_400.pt\"\
+          ), output_path)\n\n"
+        image: gitlab-registry.cern.ch/cms-phase2-repr-learning/phase2-samples:latest
+pipelineInfo:
+  description: Pretraining + RL posttraining
+  name: jepa-rl-training-pipeline
+root:
+  dag:
+    tasks:
+      importer:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-importer
+        inputs:
+          parameters:
+            uri:
+              runtimeValue:
+                constant: /eos/project/c/cms-l1ml/PhaseII-repr-learning/artifacts
+        taskInfo:
+          name: importer
+      posttrain-step:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-posttrain-step
+        dependentTasks:
+        - importer
+        - pretrain-step
+        inputs:
+          artifacts:
+            data:
+              taskOutputArtifact:
+                outputArtifactKey: artifact
+                producerTask: importer
+            encoder_in:
+              taskOutputArtifact:
+                outputArtifactKey: encoder_out
+                producerTask: pretrain-step
+        taskInfo:
+          name: posttrain-step
+      pretrain-step:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-pretrain-step
+        dependentTasks:
+        - importer
+        inputs:
+          artifacts:
+            data:
+              taskOutputArtifact:
+                outputArtifactKey: artifact
+                producerTask: importer
+        taskInfo:
+          name: pretrain-step
+  inputDefinitions:
+    parameters:
+      data_path:
+        parameterType: STRING
+schemaVersion: 2.1.0
+sdkVersion: kfp-2.9.0
