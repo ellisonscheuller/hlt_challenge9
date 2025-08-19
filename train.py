@@ -1,169 +1,130 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import gc
 from torch.utils.data import DataLoader
-from torch.optim.lr_scheduler import CosineAnnealingLR
-import logging
-import argparse
-import time
-import copy
-import faiss
+from torch.optim.lr_scheduler import LambdaLR
+import datetime
+import h5py
 import os
-
-from transformer_encoder.utils import PositionalEncoding
-from models import Classifier, Predictor, TransformerEncoder
-from masks import MaskingStrategy
-from dataloader import PUPPIDataset as PUPPIDataset
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-logger = logging.getLogger("JEPA")
-
-def cluster_tokenize(kmeans, batch):
-    B, P, F = batch.shape
-    flat = batch.view(-1, F).cpu().numpy().astype("float32")
-    _, I = kmeans.index.search(flat, 1)
-    return torch.tensor(I.reshape(B, P), dtype=torch.long)
-
-def momentum_update(encoder, target_encoder, m=0.995):
-    for param_q, param_k in zip(encoder.parameters(), target_encoder.parameters()):
-        param_k.data = param_k.data * m + param_q.data * (1. - m)
-
-def main(data_path):
-    os.makedirs("checkpoints", exist_ok=True)
-    logger.info("Loading raw data tensor...")
-    data = torch.load(data_path)[:, 0:100, :]
-    features = data[:, :, 0:4]
-    labels = data[:, 0, 4].long()
-    logger.info(f"Raw data shape: {data.shape}")
-
-    logger.info("Constructing dataset and dataloader...")
-    dataset = PUPPIDataset(features, labels)
-    dataloader = DataLoader(dataset, batch_size=512, shuffle=True, num_workers=4)
-
-    logger.info("Streaming transformed features for clustering...")
-    sample_limit = 4_000_000
-    features_list = []
-    total = 0
-
-    for batch in dataloader:
-        feats = batch["features"]
-        feats = feats.view(-1, feats.shape[-1])
-        valid = feats.abs().sum(dim=1) > 0
-        feats = feats[valid]
-        features_list.append(feats)
-        total += feats.shape[0]
-        if total >= sample_limit:
-            break
-
-    features = torch.cat(features_list, dim=0)
-    logger.info(f"Collected {features.shape[0]} feature vectors for clustering")
-
-    logger.info("Running FAISS KMeans clustering...")
-    features_np = features.cpu().numpy().astype("float32")
-    n_clusters = 500
-    kmeans = faiss.Kmeans(d=features_np.shape[1], k=n_clusters, gpu=True, seed=42)
-    kmeans.train(features_np)
-    logger.info("Clustering complete")
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    embed_size = 64
-    seq_length = 50
-    num_epochs=20
-
-    logger.info("Instantiating models...")
-    encoder = TransformerEncoder(dataset[0]["features"].shape[-1], embed_size, seq_length).to(device)
-    classifier = Classifier(embed_size, n_clusters).to(device)
-    predictor = Predictor(embed_size=embed_size, num_heads=2, num_layers=4, seq_length=seq_length).to(device)
-
-    optimizer = torch.optim.AdamW(
-        list(encoder.parameters()) + list(classifier.parameters()) + list(predictor.parameters()), lr=1e-3
-    )
-    scheduler = CosineAnnealingLR(optimizer, T_max=400)
-    loss_fn = nn.CrossEntropyLoss()
-
-    target_encoder = copy.deepcopy(encoder).to(device)
-    for param in target_encoder.parameters():
-        param.requires_grad = False
-
-    masker = MaskingStrategy(min_context=15, num_target=5)
-
-    logger.info("Training...")
-    for epoch in range(1, 20):
-        start_time = time.time()
-        encoder.train(); classifier.train(); predictor.train()
-
-        if epoch <= 50:
-            masker.set_strategy("low_pt")
-        elif epoch <= 100:
-            masker.set_strategy("high_pt")
-        else:
-            masker.set_strategy("random")
+from dataloader import *
+from loss import *
+from models import *
 
 
-        total_loss = total_jepa_loss = total_context_reco_loss = total_target_reco_loss = num_batches = 0
+if torch.cuda.is_available():
+    device = "cuda"
+else:
+    device = "cpu"
 
-        for batch in dataloader:
-            event = batch["features"].to(device)
-            targets = cluster_tokenize(kmeans, event).to(device)
+def cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps):
+    def lr_lambda(step):
+        if step < warmup_steps:
+            return step / warmup_steps
+        progress = (step - warmup_steps) / (total_steps - warmup_steps)
+        return 0.5 * (1 + math.cos(math.pi * progress))
+    return LambdaLR(optimizer, lr_lambda)
 
-            masks_context, masks_target = masker(event, device)
 
-            with torch.no_grad():
-                all_latents, _ = target_encoder(event, None)
-                target_masked = all_latents * masks_target.unsqueeze(-1)
+# Hyperparameters
+num_features = 13
+embed_size = 128
+latent_dim = 6
+proj_dim = 12
+num_particles = 100
+lr = 1e-3
+num_epochs = 400
 
-            latents_reco, _ = encoder(event, mask=masks_context)
-            logits_context = classifier(latents_reco)
 
-            context_mask_flat = masks_context.bool().view(-1)
-            logits_masked_context = logits_context.view(-1, n_clusters)[context_mask_flat]
-            targets_masked_context = targets.view(-1)[context_mask_flat]
-            context_reco_loss = loss_fn(logits_masked_context, targets_masked_context)
+encoder = TransformerEncoder(num_features, embed_size, latent_dim, num_particles).to(device).train()
+projector = Projector(latent_dim, proj_dim, hidden_dim=(proj_dim*4)).to(device).train()
 
-            logits_target = classifier(all_latents)
-            target_mask_flat = masks_target.bool().view(-1)
-            logits_masked_target = logits_target.view(-1, n_clusters)[target_mask_flat]
-            targets_masked_target = targets.view(-1)[target_mask_flat]
-            target_reco_loss = loss_fn(logits_masked_target, targets_masked_target)
+classifier = nn.Linear(proj_dim, 4).to(device).train()  
 
-            transformer_mask = (masks_context == 0).bool()
-            context, _ = encoder(event, mask=transformer_mask)
-            preds, _ = predictor(context, transformer_mask, masks_target)
-            preds = preds * masks_target.unsqueeze(-1)
-            jepa_loss = F.mse_loss(preds, target_masked)
-            embedding_loss = (jepa_loss) + (context_reco_loss) + (target_reco_loss)
-            
-            optimizer.zero_grad()
-            embedding_loss.backward()
-            optimizer.step()
+ce_loss_fn = nn.CrossEntropyLoss()
+criterion = InfoNCELoss(temperature=0.05)
 
-            momentum_update(encoder, target_encoder, m=0.9995)
+optimizer = torch.optim.Adam(
+    list(encoder.parameters()) + 
+    list(projector.parameters()) + 
+    list(classifier.parameters()),
+    lr=lr
+)
 
-            # Accumulate losses
-            total_loss += embedding_loss.item()
-            total_jepa_loss += jepa_loss.item()
-            total_context_reco_loss += context_reco_loss.item()
-            total_target_reco_loss += target_reco_loss.item()
-            num_batches += 1
+file = h5py.File("/eos/project/c/cms-l1ml/public/hackathon/phase2_ml.h5", "r")
+input = file['train'][:]
+input_tensor = torch.tensor(input[:, :, 0:5], device=device)
+input_labels = torch.tensor(input[:, 0, -1], dtype=torch.long, device=device)
 
+
+norm_constants = compute_normalization_constants(input_tensor)
+dataset = PUPPIDataset(input_tensor, input_labels, norm_constants, device=device, augment=False)
+dataloader = DataLoader(dataset, batch_size=2048, shuffle=True, num_workers=0)
+
+steps_per_epoch = len(dataloader)
+total_steps = num_epochs * steps_per_epoch
+warmup_steps = int(0.05 * total_steps)
+scheduler = cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+
+
+timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+log_path = os.path.join(os.getcwd(), f"training_log_{timestamp}.txt")
+model_path = os.path.join(os.getcwd(), f"encoder_{timestamp}.pth")
+
+steps_per_epoch = len(dataloader)
+total_steps = num_epochs * steps_per_epoch
+warmup_steps = int(0.05 * total_steps)
+scheduler = cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+
+for epoch in range(num_epochs):
+    total_loss = total_samples = 0
+    total_nce = total_ce_all = 0
+
+    for x, mask, labels in dataloader:
+        mask = torch.cat([
+            torch.zeros(mask.size(0), 1, device=mask.device, dtype=torch.bool),
+            mask.bool()
+        ], dim=1)
+
+        delta_r = compute_delta_r(x)
+        latent = encoder(x, delta_r, mask)
+        embeddings = F.normalize(projector(latent), dim=1)
+
+        loss_nce = criterion(embeddings, labels)
+        logits = classifier(embeddings)  
+        loss_ce = ce_loss_fn(logits, labels)
+
+        loss = (0.05 * loss_nce) + loss_ce  #put them on the ~same scale
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
         scheduler.step()
 
-        avg_loss = total_loss / num_batches
-        avg_jepa_loss = total_jepa_loss / num_batches
-        avg_context_reco_loss = total_context_reco_loss / num_batches
-        avg_target_reco_loss = total_target_reco_loss / num_batches
+        batch_size = x.size(0)
+        total_loss += loss.item() * batch_size
+        total_nce += loss_nce.item() * batch_size
+        total_ce_all += loss_ce.item() * batch_size
+        total_samples += batch_size
 
-        print(f"Epoch {epoch+1}/{num_epochs} | Total Loss: {avg_loss:.4f}")
-        print(f"  - JEPA Loss: {avg_jepa_loss:.4f}")
-        print(f"  - Context Reco Loss: {avg_context_reco_loss:.4f}")
-        print(f"  - Target Reco Loss:  {avg_target_reco_loss:.4f}")
+        del x, mask, labels, latent, embeddings
+        torch.cuda.empty_cache()
+        gc.collect()
 
-        save_path = f"./checkpoints/encoder_epoch_{epoch}.pt"
-        torch.save(encoder.state_dict(), save_path)
-        logger.info(f"Saved encoder checkpoint to: {save_path}")
+    avg_loss = total_loss / total_samples
+    avg_nce = total_nce / total_samples
+    avg_ce_all = total_ce_all / total_samples
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data", required=True, help="Path to the input .pt file")
-    args = parser.parse_args()
-    main(args.data)
+    log_str = (f"Epoch {epoch+1}/{num_epochs}, "
+               f"Total Loss: {avg_loss:.6f} | "
+               f"infoNCE: {avg_nce:.6f} | "
+               f"CrossEntropy: {avg_ce_all:.6f}")
+
+    with open(log_path, "a") as f:
+        f.write(log_str + "\n")
+
+    print(log_str)
+    torch.save(encoder.state_dict(), model_path)
+
+

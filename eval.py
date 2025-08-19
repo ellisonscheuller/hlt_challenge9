@@ -1,165 +1,180 @@
 import torch
 import torch.nn as nn
-import torch.optim as optim
-from torch.utils.data import DataLoader, TensorDataset
-from sklearn.decomposition import PCA
-from sklearn.manifold import TSNE
-from sklearn.metrics import classification_report, roc_auc_score, roc_curve, auc
-from sklearn.model_selection import train_test_split
-from sklearn.covariance import EmpiricalCovariance
-import matplotlib.pyplot as plt
-import seaborn as sns
-import numpy as np
-import argparse
+import gc
+from torch.utils.data import DataLoader
+import sys 
 import os
+import h5py
+import datetime
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.decomposition import PCA
+from models import *
+from dataloader import *
+from sklearn.manifold import TSNE
+from scipy.stats import gaussian_kde
 
-from models import TransformerEncoder, EvalMLP
-from dataloader import PUPPIDatasetOrg as PUPPIDataset
+outdir=os.getcwd()
 
-LABEL_MAP = {
-    0: "MinBias",
-    1: "HH → 4B",
-    2: "HH → ττ",
-    3: "VBF(H → inv)",
-    4: "VBF(H → bb)",
-    5: "VBF(H → cc)",
-    6: "ttBar",
-    7: "Z’(500) → ττ",
-    8: "X → HH"
+
+if torch.cuda.is_available():
+    device = "cuda"
+else:
+    device = "cpu"
+
+
+num_features = 13
+embed_size = 128
+latent_dim = 6
+proj_dim = 12
+num_particles = 100
+lr = 1e-3
+
+encoder = TransformerEncoder(num_features, embed_size, latent_dim, num_particles).to(device).eval()
+
+state_dict = torch.load("<trained model>.pth")
+encoder.load_state_dict(state_dict)
+
+encoder.eval()
+
+
+file = h5py.File("/eos/project/c/cms-l1ml/public/hackathon/phase2_ml.h5", "r")
+input = file['test'][:]
+input_tensor = torch.tensor(input[:, :, 0:5], device=device)
+input_labels = torch.tensor(input[:, 0, -1], dtype=torch.long, device=device)
+
+
+norm_constants = compute_normalization_constants(input_tensor)
+dataset = PUPPIDataset(input_tensor, input_labels, norm_constants, device=device, augment=False)
+dataloader = DataLoader(dataset, batch_size=2048, shuffle=True, num_workers=0)
+
+
+
+batch_size = 1024
+datasets = {
+    "label_{}".format(label): input_tensor[input_labels == label]
+    for label in range(7)
+}
+
+latents_all = {}
+norm_constants = compute_normalization_constants(input_tensor)
+
+for name, data in datasets.items():
+    dataset = PUPPIDataset(data, labels=None, norm_constants=norm_constants, device=device, augment=False)
+    dataloader = DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=0)
+
+    torch.cuda.empty_cache()
+    latents_list = []
+
+    for x, mask in dataloader:
+        mask = torch.cat([
+         torch.zeros(mask.size(0), 1, device=mask.device, dtype=mask.dtype), 
+            mask
+        ], dim=1)
+
+        delta_r = compute_delta_r(x)
+        latent = encoder(x, delta_r, mask).detach().cpu()
+        latents_list.append(latent)
+        
+
+    latents_all[name] = torch.cat(latents_list, dim=0)
+    del dataset, dataloader, latents_list
+    gc.collect()
+    torch.cuda.empty_cache()
+
+import numpy as np
+import matplotlib.pyplot as plt
+from sklearn.decomposition import PCA
+
+
+classes_to_plot = {
+    'label_0': {'label': 'MinBias', 'color': 'blue', 'alpha': 0.1},
+    'label_1': {'label': 'tt̄', 'color': 'red', 'alpha': 0.1},
+    'label_2': {'label': 'HH4B', 'color': 'green', 'alpha': 0.1},
+    'label_3': {'label': 'VBF', 'color': 'orange', 'alpha': 0.1},
+    'label_4': {'label': 'Z′', 'color': 'purple', 'alpha': 0.1},
+    'label_5': {'label': 'SMJ', 'color': 'black', 'alpha': 0.1},
+    'label_6': {'label': 'SUEP', 'color': 'pink', 'alpha': 0.1},
 }
 
 
-def plot_latents(X, y, method, save_dir):
-    reducer = PCA(n_components=2) if method == "pca" else TSNE(n_components=2, perplexity=30, random_state=42)
-    X_2d = reducer.fit_transform(X)
-    labels_named = np.vectorize(LABEL_MAP.get)(y)
-    plt.figure(figsize=(8, 7))
-    sns.scatterplot(x=X_2d[:, 0], y=X_2d[:, 1], hue=labels_named, palette="tab10", s=8, alpha=0.7)
-    plt.title(f"{method.upper()} Projection of Latent Space")
-    plt.xlabel(f"{method.upper()} Component 1")
-    plt.ylabel(f"{method.upper()} Component 2")
-    plt.legend(title="Class", loc="best")
-    plt.tight_layout()
-    plt.savefig(f"{save_dir}/{method}_latent_plot.png")
-    plt.show()
+embeddings_list = []
+slice_map = {}
+
+start_idx = 0
+for key, config in classes_to_plot.items():
+    emb = latents_all[key].detach().cpu().numpy()
+    embeddings_list.append(emb)
+    N = emb.shape[0]
+    slice_map[key] = (start_idx, start_idx + N)
+    start_idx += N
 
 
-def main(data_path, encoder_path):
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    save_dir = "eval_plots"
-    os.makedirs(os.path.join(os.getcwd(), save_dir), exist_ok=True)
+combined = np.vstack(embeddings_list)
+pca = PCA(n_components=2)
+combined_2d = pca.fit_transform(combined)
 
-    data = torch.load(data_path)[:, 0:100, :]
-    features = data[:, :, 0:4]
-    labels = data[:, 0, 4].long()
-    dataset = PUPPIDataset(features, labels)
-    dataloader = DataLoader(dataset, batch_size=512, shuffle=False, num_workers=4)
+plt.figure(figsize=(8, 6))
+for key, config in classes_to_plot.items():
+    start, end = slice_map[key]
+    emb_2d = combined_2d[start:end]
+    plt.scatter(emb_2d[:, 0], emb_2d[:, 1], 
+                s=5, alpha=config['alpha'], 
+                label=config['label'], 
+                color=config['color'])
 
-    encoder = TransformerEncoder(dataset[0]["features"].shape[-1], 64, 50).to(device)
-    encoder.load_state_dict(torch.load(encoder_path))
-    encoder.eval()
+plt.xlabel("PCA Component 1")
+plt.ylabel("PCA Component 2")
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.savefig(os.path.join(outdir, "pca_latents.png"), dpi=300)
+plt.close()
 
-    all_latents, all_labels = [], []
-    with torch.no_grad():
-        for batch in dataloader:
-            x = batch['features'].to(device)
-            y = batch['label'].to(device)
-            z, _ = encoder(x)
-            z = z.mean(dim=1)
-            all_latents.append(z.cpu())
-            all_labels.append(y.cpu())
+# === t-SNE ===
+tsne = TSNE(n_components=2, init="random", random_state=42, perplexity=50)
+combined_tsne = tsne.fit_transform(combined)
 
-    X = torch.cat(all_latents).numpy()
-    y = torch.cat(all_labels).numpy()
+plt.figure(figsize=(8, 6))
+for key, config in classes_to_plot.items():
+    start, end = slice_map[key]
+    emb_2d = combined_tsne[start:end]
+    plt.scatter(emb_2d[:, 0], emb_2d[:, 1],
+                s=5, alpha=config['alpha'],
+                label=config['label'],
+                color=config['color'])
+plt.xlabel("t-SNE Component 1")
+plt.ylabel("t-SNE Component 2")
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.savefig(os.path.join(outdir, "tsne_latents.png"), dpi=300)
+plt.close()
 
-    plot_latents(X, y, "pca", save_dir)
-    plot_latents(X, y, "tsne", save_dir)
+# === KDE plots per class (using first 2 PCA components for density) ===
+plt.figure(figsize=(12, 8))
+for i, (key, config) in enumerate(classes_to_plot.items()):
+    start, end = slice_map[key]
+    emb_2d = combined_2d[start:end]
 
-    X_train, X_test, y_train, y_test = train_test_split(X, y, stratify=y, test_size=0.2, random_state=42)
-    X_train = torch.tensor(X_train, dtype=torch.float32).to(device)
-    X_test = torch.tensor(X_test, dtype=torch.float32).to(device)
-    y_train = torch.tensor(y_train, dtype=torch.long).to(device)
-    y_test = torch.tensor(y_test, dtype=torch.long).to(device)
+    # KDE in 2D
+    x, y = emb_2d[:, 0], emb_2d[:, 1]
+    xy = np.vstack([x, y])
+    kde = gaussian_kde(xy)
+    xi, yi = np.mgrid[x.min():x.max():200j, y.min():y.max():200j]
+    zi = kde(np.vstack([xi.flatten(), yi.flatten()]))
 
-    train_loader = DataLoader(TensorDataset(X_train, y_train), batch_size=512, shuffle=True)
-    test_loader = DataLoader(TensorDataset(X_test, y_test), batch_size=512)
+    plt.contour(xi, yi, zi.reshape(xi.shape),
+                colors=config['color'],
+                alpha=0.7,
+                linewidths=1.0,
+                label=config['label'])
 
-    model = EvalMLP(input_dim=X.shape[1], num_classes=len(np.unique(y))).to(device)
-    optimizer = optim.Adam(model.parameters(), lr=1e-3)
-    criterion = nn.CrossEntropyLoss()
-
-    for epoch in range(20):
-        model.train()
-        total_loss = 0
-        for xb, yb in train_loader:
-            optimizer.zero_grad()
-            loss = criterion(model(xb), yb)
-            loss.backward()
-            optimizer.step()
-            total_loss += loss.item()
-        print(f"Epoch {epoch+1}: Loss = {total_loss / len(train_loader):.4f}")
-
-    # Evaluate classifier
-    model.eval()
-    all_logits, all_targets = [], []
-    with torch.no_grad():
-        for xb, yb in test_loader:
-            all_logits.append(model(xb).cpu())
-            all_targets.append(yb.cpu())
-
-    logits = torch.cat(all_logits)
-    probs = torch.softmax(logits, dim=1).numpy()
-    y_pred = np.argmax(probs, axis=1)
-    y_true = torch.cat(all_targets).numpy()
-
-    target_names = [LABEL_MAP[i] for i in sorted(np.unique(y_true))]
-    print("Classification Report:\n", classification_report(y_true, y_pred, target_names=target_names))
-
-    plt.figure(figsize=(10, 7))
-    for class_id in np.unique(y_true):
-        if class_id == 0:
-            continue
-        bin_true = (y_true == class_id).astype(int)
-        bin_score = probs[:, class_id]
-        fpr, tpr, _ = roc_curve(bin_true, bin_score)
-        fpr_khz = fpr * (40 * 1e3) * (2760 / 3564)
-        plt.plot(fpr_khz, tpr, label=f"{LABEL_MAP[class_id]} (AUC={auc(fpr, tpr):.2f})")
-
-    plt.xscale("log")
-    plt.xlabel("L1 Rate [kHz]")
-    plt.ylabel("Signal Efficiency")
-    plt.title("Supervised ROC Curves")
-    plt.legend()
-    plt.grid(True)
-    plt.tight_layout()
-    plt.show()
-    plt.savefig(f"{save_dir}/supervised_rocs.png")
-
-    # Mahalanobis anomaly scoring
-    bkg_latents = X[y == 0]
-    cov = EmpiricalCovariance().fit(bkg_latents)
-    mahalanobis_scores = cov.mahalanobis(X)
-    anomaly_labels = (y != 0).astype(int)
-
-    fpr, tpr, _ = roc_curve(anomaly_labels, mahalanobis_scores)
-    fpr_khz = fpr * (40 * 1e3) * (2760 / 3564)
-
-    plt.figure(figsize=(8, 6))
-    plt.plot(fpr_khz, tpr, label=f"Unsupervised Anomaly Score (AUC={auc(fpr, tpr):.2f})", color="black")
-    plt.xscale("log")
-    plt.xlabel("L1 Rate [kHz]")
-    plt.ylabel("Signal Efficiency")
-    plt.title("Anomaly Detection ROC")
-    plt.legend()
-    plt.grid(True)
-    plt.tight_layout()
-    plt.show()
-    plt.savefig(f"{save_dir}/anomaly_rocs.png")
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--data", required=True, help="Path to .pt test data")
-    parser.add_argument("--encoder", required=True, help="Path to saved encoder .pt file")
-    args = parser.parse_args()
-    main(args.data, args.encoder)
+plt.xlabel("PCA Component 1")
+plt.ylabel("PCA Component 2")
+plt.title("KDE Contours of Latents (PCA-reduced)")
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.savefig(os.path.join(outdir, "kde_latents.png"), dpi=300)
+plt.close()
