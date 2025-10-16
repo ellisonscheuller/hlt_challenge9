@@ -103,9 +103,9 @@ def main(root_files: str, output_path: str):
         tree = uproot.open(file_path)["Events"]
 
         pt, eta, phi, dxy, btag, has_dxy, has_btag = gather_particles(tree)
-        feats, labels_vec = process_particles(pt, eta, phi, dxy, btag, has_dxy, has_btag, label=label)
+        event_tensor = process_particles(pt, eta, phi, dxy, btag, has_dxy, has_btag, label=label)
 
-        tensors.append((feats, labels_vec))
+        tensors.append(event_tensor)
 
     full_tensor = torch.cat(tensors, dim=0)
     n_events = full_tensor.shape[0]
