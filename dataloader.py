@@ -27,9 +27,15 @@ def compute_normalization_constants(data):
     has_dxy  = data[:, :, 5] > 0.5
     has_btag = data[:, :, 6] > 0.5
 
+    valid_pt = pt > 0
 
-    pt_log = torch.log1p(pt)
-    pt_min, pt_max = pt_log.min(), pt_log.max()
+    if valid_pt.any():
+        pt_log = torch.log1p(pt[valid_pt])
+        pt_min, pt_max = pt_log.min(), pt_log.max()
+    else:
+        pt_min = torch.tensor(0.0)
+        pt_max = torch.tensor(1.0)
+
     eta_min, eta_max = eta.min(), eta.max()
     phi_min, phi_max = -torch.pi, torch.pi  
     if has_dxy.any():
