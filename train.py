@@ -107,7 +107,7 @@ def main(data_path):
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
     log_path = os.path.join(os.getcwd(), f"training_log_{timestamp}.txt")
-    model_path = os.path.join(os.getcwd(), f"encoder_{timestamp}.pth")
+    model_path = os.path.join(os.getcwd(), "checkpoints", f"encoder_{timestamp}.pth")
 
     steps_per_epoch = len(dataloader)
     total_steps = num_epochs * steps_per_epoch
