@@ -41,6 +41,7 @@ def main(data_path, encoder_path):
 
 
     data = torch.load(data_path)[:, 0:100, :]
+    data = torch.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
     input_tensor = data[:, :, 0:7]
     input_labels = data[:, 0, -1].long()
 
@@ -51,16 +52,16 @@ def main(data_path, encoder_path):
 
 
     batch_size = 128 #I change this from 1024
-    # datasets = {
-    #     "label_{}".format(label): input_tensor[input_labels == label]
-    #     for label in range(7)
-    # } #I commented this just for testing, bring it back later
     datasets = {
-    "label_0": input_tensor[input_labels == 0]
-    }
-    classes_to_plot = {
-        "label_0": {"label": "DY", "color": "blue", "alpha": 0.1}
-    }
+        "label_{}".format(label): input_tensor[input_labels == label]
+        for label in range(3)
+    } #I commented this just for testing, bring it back later
+    # datasets = {
+    # "label_0": input_tensor[input_labels == 0]
+    # }
+    # classes_to_plot = {
+    #     "label_0": {"label": "DY", "color": "blue", "alpha": 0.1}
+    # }
 
 
     latents_all = {}
@@ -97,15 +98,15 @@ def main(data_path, encoder_path):
     from sklearn.decomposition import PCA
 
 
-    # classes_to_plot = {
-    #     'label_0': {'label': 'MinBias', 'color': 'blue', 'alpha': 0.1},
-    #     'label_1': {'label': 'tt̄', 'color': 'red', 'alpha': 0.1},
-    #     'label_2': {'label': 'HH4B', 'color': 'green', 'alpha': 0.1},
-    #     'label_3': {'label': 'VBF', 'color': 'orange', 'alpha': 0.1},
-    #     'label_4': {'label': 'Z′', 'color': 'purple', 'alpha': 0.1},
-    #     'label_5': {'label': 'SMJ', 'color': 'black', 'alpha': 0.1},
-    #     'label_6': {'label': 'SUEP', 'color': 'pink', 'alpha': 0.1},
-    # }
+    classes_to_plot = {
+        'label_0': {'label': 'DY', 'color': 'blue', 'alpha': 0.1},
+        'label_1': {'label': 'QCD', 'color': 'red', 'alpha': 0.1},
+        'label_2': {'label': 'HH4B', 'color': 'green', 'alpha': 0.1},
+        # 'label_3': {'label': 'VBF', 'color': 'orange', 'alpha': 0.1},
+        # 'label_4': {'label': 'Z′', 'color': 'purple', 'alpha': 0.1},
+        # 'label_5': {'label': 'SMJ', 'color': 'black', 'alpha': 0.1},
+        # 'label_6': {'label': 'SUEP', 'color': 'pink', 'alpha': 0.1},
+    }
 
 
     embeddings_list = []

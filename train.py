@@ -67,36 +67,37 @@ def main(data_path):
 
 
     data = torch.load(data_path)
+    data = torch.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0) # I added this line to handle NaNs/Infs
     if not torch.isfinite(data).all():
         raise ValueError("Loaded tensor contains NaNs or Infs") #just for debugging!
     feature_block = data[:, :, :7]
-    label_block = data[:, 0, -1]
+    label_block = data[:, 0, -1].long()
 
     finite_feat = feature_block[torch.isfinite(feature_block)]
     if finite_feat.numel() == 0:
         raise ValueError("feature_block has no finite values")
 
-    feature_block = data[:, :, :7]
-    for idx in range(feature_block.size(-1)):
-        feat_slice = feature_block[:, :, idx]
-        finite_vals = feat_slice[torch.isfinite(feat_slice)]
-        if finite_vals.numel() == 0:
-            logger.info("feature %d has no finite entries", idx)
-            continue
-        logger.info(
-            "feature %d | min %.4f | max %.4f | abs-max %.4f",
-            idx,
-            finite_vals.min().item(),
-            finite_vals.max().item(),
-            finite_vals.abs().max().item()
-        )
+    # feature_block = data[:, :, :7]
+    # for idx in range(feature_block.size(-1)):
+    #     feat_slice = feature_block[:, :, idx]
+    #     finite_vals = feat_slice[torch.isfinite(feat_slice)]
+    #     if finite_vals.numel() == 0:
+    #         logger.info("feature %d has no finite entries", idx)
+    #         continue
+    #     logger.info(
+    #         "feature %d | min %.4f | max %.4f | abs-max %.4f",
+    #         idx,
+    #         finite_vals.min().item(),
+    #         finite_vals.max().item(),
+    #         finite_vals.abs().max().item()
+    #     )
 
-    input_tensor = data[:, :, :7]
-    input_labels = data[:, 0, -1].long()
+    # input_tensor = data[:, :, :7]
+    # input_labels = data[:, 0, -1].long()
 
 
-    norm_constants = compute_normalization_constants(input_tensor)
-    dataset = PUPPIDataset(input_tensor, input_labels, norm_constants, device=device, augment=False)
+    norm_constants = compute_normalization_constants(feature_block)
+    dataset = PUPPIDataset(feature_block, label_block, norm_constants, device=device, augment=False)
     dataloader = DataLoader(dataset, batch_size=128, shuffle=True, num_workers=0)
 
     steps_per_epoch = len(dataloader)
