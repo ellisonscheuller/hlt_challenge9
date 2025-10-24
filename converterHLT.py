@@ -108,6 +108,8 @@ def main(root_files: str, output_path: str):
         tensors.append(event_tensor)
 
     full_tensor = torch.cat(tensors, dim=0)
+    max_events = 9000
+    full_tensor = full_tensor[:max_events]
     n_events = full_tensor.shape[0]
 
     indices = torch.randperm(n_events)

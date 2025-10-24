@@ -41,7 +41,7 @@ def main(data_path):
     os.makedirs("checkpoints", exist_ok=True)
     logger.info("Loading raw data tensor...")
     # Hyperparameters
-    num_features = 7 #I changed it!
+    num_features = 7
     embed_size = 128
     latent_dim = 6
     proj_dim = 12
@@ -53,21 +53,8 @@ def main(data_path):
     encoder = TransformerEncoder(num_features, embed_size, latent_dim, num_particles).to(device).train()
     projector = Projector(latent_dim, proj_dim, hidden_dim=(proj_dim*4)).to(device).train()
 
-    classifier = nn.Linear(proj_dim, 4).to(device).train()  
-
-    ce_loss_fn = nn.CrossEntropyLoss()
-    criterion = InfoNCELoss(temperature=0.05)
-
-    optimizer = torch.optim.Adam(
-        list(encoder.parameters()) + 
-        list(projector.parameters()) + 
-        list(classifier.parameters()),
-        lr=lr
-    )
-
-
-    data = torch.load(data_path)
-    data = torch.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0) # I added this line to handle NaNs/Infs
+    data = torch.load(data_path, map_location = device)
+    data = torch.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0) # added this line to handle NaNs/Infs
     if not torch.isfinite(data).all():
         raise ValueError("Loaded tensor contains NaNs or Infs") #just for debugging!
     feature_block = data[:, :, :7]
@@ -76,6 +63,36 @@ def main(data_path):
     finite_feat = feature_block[torch.isfinite(feature_block)]
     if finite_feat.numel() == 0:
         raise ValueError("feature_block has no finite values")
+
+
+    #add weighting to the cross-entropy loss 
+    # num_classes = int(label_block.max().item()) + 1
+    # class_counts = torch.bincount(label_block, minlength=num_classes).float()
+
+    # base_weights = class_counts.sum() / class_counts.clamp(min=1)
+
+    # hadronic_boost = 2.0  # scales labels 1, 2, 3 up
+    # dy_scale = 0.5       # scales label 0 down
+    # base_weights[0] *= dy_scale
+    # base_weights[1:] *= hadronic_boost
+
+    # class_weights = base_weights / base_weights.mean()
+    # ce_loss_fn = nn.CrossEntropyLoss(weight=class_weights.to(device))
+
+    class_weights = torch.tensor([1.0, 1.0, 2.0, 1.0, 2.0], device=device)
+    ce_loss_fn = nn.CrossEntropyLoss(weight=class_weights)
+
+
+    num_classes = int(label_block.max().item()) + 1
+    criterion = InfoNCELoss(temperature=0.05)
+
+    classifier = nn.Linear(proj_dim, num_classes).to(device).train()
+    optimizer = torch.optim.Adam(
+        list(encoder.parameters()) + 
+        list(projector.parameters()) + 
+        list(classifier.parameters()),
+        lr=lr
+    )
 
     # feature_block = data[:, :, :7]
     # for idx in range(feature_block.size(-1)):
@@ -98,7 +115,7 @@ def main(data_path):
 
     norm_constants = compute_normalization_constants(feature_block)
     dataset = PUPPIDataset(feature_block, label_block, norm_constants, device=device, augment=False)
-    dataloader = DataLoader(dataset, batch_size=128, shuffle=True, num_workers=0)
+    dataloader = DataLoader(dataset, batch_size=2048, shuffle=True, num_workers=0)
 
     steps_per_epoch = len(dataloader)
     total_steps = num_epochs * steps_per_epoch
