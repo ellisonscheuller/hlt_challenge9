@@ -11,10 +11,12 @@ import argparse
 import math
 import time
 import copy
+from sklearn.model_selection import train_test_split
 from dataloader import *
 from loss import *
 from models import *
-
+from monitoring import make_train_val_split, build_train_val_loaders, delta_r_from_normalized, train_epoch, validate_epoch, EarlyStopping
+import random, numpy as np
 
 if torch.cuda.is_available():
     device = "cuda"
@@ -57,30 +59,14 @@ def main(data_path):
     data = torch.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0) # added this line to handle NaNs/Infs
     if not torch.isfinite(data).all():
         raise ValueError("Loaded tensor contains NaNs or Infs") #just for debugging!
-    feature_block = data[:, :, :7]
+    feature_block = data[:, :num_particles, :7]
     label_block = data[:, 0, -1].long()
 
     finite_feat = feature_block[torch.isfinite(feature_block)]
     if finite_feat.numel() == 0:
         raise ValueError("feature_block has no finite values")
 
-
-    #add weighting to the cross-entropy loss 
-    # num_classes = int(label_block.max().item()) + 1
-    # class_counts = torch.bincount(label_block, minlength=num_classes).float()
-
-    # base_weights = class_counts.sum() / class_counts.clamp(min=1)
-
-    # hadronic_boost = 2.0  # scales labels 1, 2, 3 up
-    # dy_scale = 0.5       # scales label 0 down
-    # base_weights[0] *= dy_scale
-    # base_weights[1:] *= hadronic_boost
-
-    # class_weights = base_weights / base_weights.mean()
-    # ce_loss_fn = nn.CrossEntropyLoss(weight=class_weights.to(device))
-
-    class_weights = torch.tensor([1.0, 1.0, 2.0, 1.0, 2.0], device=device)
-    ce_loss_fn = nn.CrossEntropyLoss(weight=class_weights)
+    ce_loss_fn = nn.CrossEntropyLoss()
 
 
     num_classes = int(label_block.max().item()) + 1
@@ -94,96 +80,73 @@ def main(data_path):
         lr=lr
     )
 
-    # feature_block = data[:, :, :7]
-    # for idx in range(feature_block.size(-1)):
-    #     feat_slice = feature_block[:, :, idx]
-    #     finite_vals = feat_slice[torch.isfinite(feat_slice)]
-    #     if finite_vals.numel() == 0:
-    #         logger.info("feature %d has no finite entries", idx)
-    #         continue
-    #     logger.info(
-    #         "feature %d | min %.4f | max %.4f | abs-max %.4f",
-    #         idx,
-    #         finite_vals.min().item(),
-    #         finite_vals.max().item(),
-    #         finite_vals.abs().max().item()
-    #     )
+    # Split (e.g., 90/10)
+    X_tr, y_tr, X_val, y_val, _, _ = make_train_val_split(feature_block, label_block, val_size=0.10, random_state=42)
 
-    # input_tensor = data[:, :, :7]
-    # input_labels = data[:, 0, -1].long()
+    # Compute normalization on TRAIN ONLY
+    norm_constants = compute_normalization_constants(X_tr)
 
-
-    norm_constants = compute_normalization_constants(feature_block)
-    dataset = PUPPIDataset(feature_block, label_block, norm_constants, device=device, augment=False)
-    dataloader = DataLoader(dataset, batch_size=2048, shuffle=True, num_workers=0)
-
-    steps_per_epoch = len(dataloader)
-    total_steps = num_epochs * steps_per_epoch
-    warmup_steps = int(0.05 * total_steps)
-    scheduler = cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+    # Build loaders (use train stats for both)
+    train_loader, val_loader = build_train_val_loaders(
+        X_tr, y_tr, X_val, y_val, norm_constants, device=device, batch_size=2048, augment=False
+    )
 
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-
     log_path = os.path.join(os.getcwd(), f"training_log_{timestamp}.txt")
     model_path = os.path.join(os.getcwd(), "checkpoints", f"encoder_{timestamp}.pth")
 
-    steps_per_epoch = len(dataloader)
+    # Scheduler based on TRAIN steps
+    steps_per_epoch = len(train_loader)
     total_steps = num_epochs * steps_per_epoch
     warmup_steps = int(0.05 * total_steps)
     scheduler = cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
 
+    best_val = float("inf")
+    es = EarlyStopping(patience=100, mode="min", min_delta=0.0)
+
     for epoch in range(num_epochs):
-        total_loss = total_samples = 0
-        total_nce = total_ce_all = 0
+        tr = train_epoch(
+            encoder, projector, classifier,
+            ce_loss_fn, criterion,
+            train_loader, norm_constants, device,
+            optimizer, scheduler, contrastive_weight=0.05
+        )
+        va = validate_epoch(
+            encoder, projector, classifier,
+            ce_loss_fn, criterion,
+            val_loader, norm_constants, device,
+            contrastive_weight=0.05
+        )
 
-        for x, mask, labels in dataloader:
-            x = x.to(device)
-            mask = mask.to(device)
-            labels = labels.to(device)
-            mask = torch.cat([
-                torch.zeros(mask.size(0), 1, device=mask.device, dtype=torch.bool),
-                mask.bool()
-            ], dim=1)
-
-            delta_r = compute_delta_r(x)
-            latent = encoder(x, delta_r, mask)
-            embeddings = F.normalize(projector(latent), dim=1)
-
-            loss_nce = criterion(embeddings, labels)
-            logits = classifier(embeddings)  
-            loss_ce = ce_loss_fn(logits, labels)
-
-            loss = (0.05 * loss_nce) + loss_ce  #put them on the ~same scale
-
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            scheduler.step()
-
-            batch_size = x.size(0)
-            total_loss += loss.item() * batch_size
-            total_nce += loss_nce.item() * batch_size
-            total_ce_all += loss_ce.item() * batch_size
-            total_samples += batch_size
-
-            del x, mask, labels, latent, embeddings
-            torch.cuda.empty_cache()
-            gc.collect()
-
-        avg_loss = total_loss / total_samples
-        avg_nce = total_nce / total_samples
-        avg_ce_all = total_ce_all / total_samples
-
-        log_str = (f"Epoch {epoch+1}/{num_epochs}, "
-                f"Total Loss: {avg_loss:.6f} | "
-                f"infoNCE: {avg_nce:.6f} | "
-                f"CrossEntropy: {avg_ce_all:.6f}")
-
+        log_str = (f"Epoch {epoch+1}/{num_epochs} | "
+                f"Train: loss {tr['loss']:.6f}, InfoNCE {tr['nce']:.6f}, CrossEntropy {tr['ce']:.6f}, acc {tr['acc']:.4f} | "
+                f"Val:   loss {va['loss']:.6f}, InfoNCE {va['nce']:.6f}, CrossEntropy {va['ce']:.6f}, acc {va['acc']:.4f}")
+        print(log_str)
         with open(log_path, "a") as f:
             f.write(log_str + "\n")
 
-        print(log_str)
-        torch.save(encoder.state_dict(), model_path)
+        # save best on validation loss 
+        if va["loss"] < best_val:
+            best_val = va["loss"]
+            torch.save(
+                {
+                    "encoder": encoder.state_dict(),
+                    "projector": projector.state_dict(),
+                    "classifier": classifier.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "epoch": epoch,
+                    "norm_constants": {k: (v.detach().cpu() if torch.is_tensor(v) else v)
+                                    for k, v in norm_constants.items()},
+                },
+                model_path.replace("encoder_", "ckpt_")
+            )
+            torch.save(encoder.state_dict(), model_path)
+            print(f"Saved best encoder to: {model_path}")
+
+        if es.step(va["loss"]):
+            print("Early stopping triggered.")
+            break
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
