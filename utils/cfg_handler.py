@@ -1,0 +1,75 @@
+import yaml
+from pathlib import Path
+from typing import Union
+
+class train_config:
+    def __init__(self, config_path: str):
+        try:
+            with open(config_path, 'r') as f:
+                self.cfg = yaml.safe_load(f)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"Configuration file not found: {config_path}")
+    
+    def get_hyperparam(self) -> Union[str, int, float, dict]:
+        """Retrieve hyperparameters configuration."""
+        hyperparam_cfg = self.cfg.get("training", {}).get("hyperparameters", {})
+        if not hyperparam_cfg:
+            raise ValueError("Hyperparameters configuration not found in the config file.")
+        return hyperparam_cfg
+    
+    def model_name(self) -> str:
+        """Retrieve model name from configuration."""
+        model_name = self.cfg.get("model_name", "")
+        if not model_name:
+            raise ValueError("Model name not found in the config file.")
+        return model_name
+    
+    def get_data_cfg(self) -> Union[str, int, float, dict]:
+        """Retrieve data configuration."""
+        data_cfg = self.cfg.get("training", {}).get("data", {})
+        if not data_cfg:
+            raise ValueError("Data configuration not found in the config file.")
+        return data_cfg
+    
+class data_config:
+    def __init__(self, config_path: str):
+        try:
+            with open(config_path, 'r') as f:
+                self.cfg = yaml.safe_load(f)
+        except FileNotFoundError:
+            raise FileNotFoundError(f"Configuration file not found: {config_path}")
+    
+    def get_file_label_map(self) -> list[tuple[str, int]]:
+        """Retrieve list of (file_path, class_label) tuples from the config."""
+        samples = self.cfg.get("data_processing", {}).get("samples", [])
+        if not samples:
+            raise ValueError("Samples configuration not found in the config file.")
+        
+        file_label_tuples = []
+        for cls_label, sample_dict in enumerate(samples):
+            fnames = list(sample_dict.values())[0]
+            if fnames is not None:
+                for fname in fnames:
+                    file_label_tuples.append((fname, cls_label))
+        return file_label_tuples
+
+    def get_ds_name(self) -> str:
+        """Retrieve dataset name from configuration."""
+        ds_name = self.cfg.get("ds_name", "")
+        if not ds_name:
+            raise ValueError("Dataset name not found in the config file.")
+        return ds_name    
+    
+    def get(self, key: str, default=None):
+        """Data processing getter for configuration values."""
+        return self.cfg["data_processing"].get(key, default)
+    
+    def __getitem__(self, key: str):
+        """Allow dictionary-like access to configuration values."""
+        return self.cfg["data_processing"][key]
+
+def join_remote(prefix: str, p) -> str:
+    """Join a redirector like root://host with a local/posix path safely."""
+    p_str = p.as_posix() if isinstance(p, Path) else str(p)
+    sep = '//' if p_str.startswith('/') else '/'
+    return f"{prefix.rstrip('/')}{sep}{p_str.lstrip('/')}"
