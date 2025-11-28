@@ -1,0 +1,16 @@
+.ipynb_checkpoints/
+__pycache__/
+checkpoints/
+configs/
+wandb/
+plots/
+logs/
+nbs/
+data/
+*.log
+*.png
+*.pdf
+*.pth
+*.ipynb
+*.yaml
+*.pt

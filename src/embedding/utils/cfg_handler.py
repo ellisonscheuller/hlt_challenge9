@@ -9,6 +9,13 @@ class train_config:
                 self.cfg = yaml.safe_load(f)
         except FileNotFoundError:
             raise FileNotFoundError(f"Configuration file not found: {config_path}")
+        
+    def get_model_name(self) -> str:
+        """Retrieve model name from configuration."""
+        model_name = self.cfg.get("model_name", "")
+        if not model_name:
+            raise ValueError("Model name not found in the config file.")
+        return model_name
     
     def get_hyperparam(self) -> Union[str, int, float, dict]:
         """Retrieve hyperparameters configuration."""
@@ -17,19 +24,31 @@ class train_config:
             raise ValueError("Hyperparameters configuration not found in the config file.")
         return hyperparam_cfg
     
-    def model_name(self) -> str:
-        """Retrieve model name from configuration."""
-        model_name = self.cfg.get("model_name", "")
-        if not model_name:
-            raise ValueError("Model name not found in the config file.")
-        return model_name
-    
-    def get_data_cfg(self) -> Union[str, int, float, dict]:
-        """Retrieve data configuration."""
-        data_cfg = self.cfg.get("training", {}).get("data", {})
+    def get_datacfg(self) -> Union[str, int, float, dict]:
+        """Retrieve data processing configuration."""
+        data_cfg = self.get("data", {})
         if not data_cfg:
             raise ValueError("Data configuration not found in the config file.")
         return data_cfg
+    
+    def get_hyperparams(self) -> dict:
+        """Retrieve hyperparameters dictionary."""
+        train_hyperparams = self.cfg.get("hyperparameters", {})
+        if not train_hyperparams:
+            raise ValueError("Hyperparameters not found in the config file.")
+        return train_hyperparams
+    
+    def get_hyperparam(self, key: str, default=None):
+        """Hyperparameter getter for configuration values."""
+        return self.cfg["hyperparameters"].get(key, default)
+    
+    def get_trdata_cfg(self, key: str, default=None):
+        """Training data processing getter for configuration values."""
+        return self.cfg["data"].get(key, default)
+    
+    def get_entire_cfg(self) -> dict:
+        """Retrieve the entire configuration dictionary."""
+        return self.cfg
     
 class data_config:
     def __init__(self, config_path: str):
@@ -38,6 +57,10 @@ class data_config:
                 self.cfg = yaml.safe_load(f)
         except FileNotFoundError:
             raise FileNotFoundError(f"Configuration file not found: {config_path}")
+        
+    def __getitem__(self, key: str):
+        """Allow dictionary-like access to configuration values."""
+        return self.cfg["data_processing"][key]
     
     def get_file_label_map(self) -> list[tuple[str, int]]:
         """Retrieve list of (file_path, class_label) tuples from the config."""
@@ -64,9 +87,9 @@ class data_config:
         """Data processing getter for configuration values."""
         return self.cfg["data_processing"].get(key, default)
     
-    def __getitem__(self, key: str):
-        """Allow dictionary-like access to configuration values."""
-        return self.cfg["data_processing"][key]
+    def get_entire_cfg(self) -> dict:
+        """Retrieve the entire configuration dictionary."""
+        return self.cfg
 
 def join_remote(prefix: str, p) -> str:
     """Join a redirector like root://host with a local/posix path safely."""

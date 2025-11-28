@@ -1,27 +1,38 @@
 import argparse
+import datetime
+import logging
 from pathlib import Path
 import os
 from tqdm import tqdm
-from utils.cfg_handler import data_config, join_remote
+from embedding.utils.cfg_handler import data_config, join_remote
+from embedding.utils.data_utils import softkill
 import glob
 import torch
 import numpy as np
 import uproot
 import awkward as ak
-import warnings
+from typing import Union
 uproot.source.xrootd.XRootDSource.timeout = 480
+
+# Making it possible to log to file as well as to console
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("converterHLT")
 
 def process_particles(
         pt: ak.Array, eta: ak.Array, phi: ak.Array, dxy: ak.Array, btag: ak.Array, has_dxy: ak.Array, has_btag: ak.Array, 
         label: int, 
         n_objects: int = 200,
+        sort_by_pt: bool = False,
     ) -> torch.Tensor:
     particles = ak.zip({"pt": pt, "eta": eta, "phi": phi, "dxy": dxy, "btag": btag, "has_dxy": has_dxy, "has_btag": has_btag})
+    if sort_by_pt:
+        logger.info("Sorting particles by pt")
+        particles = particles[ak.argsort(particles.pt, axis=1, ascending=False)]
     counts = ak.num(particles.pt, axis=1)
     clipped_events = counts > n_objects
     if ak.any(clipped_events):
         lost = int(ak.sum(counts[clipped_events] - n_objects))
-        warnings.warn(f"{int(ak.sum(clipped_events))} events clipped; {lost} particles lost. Increase n_objects to avoid this.")
+        logger.warning(f"{int(ak.sum(clipped_events))} events clipped; {lost} particles lost. Increase n_objects to avoid this.")
     padded = ak.pad_none(particles, n_objects, axis=1, clip=True)
     array = np.stack(
         [
@@ -58,6 +69,7 @@ def gather_particles(tree: uproot.TTree, max_events: int = -1) -> tuple[ak.Array
     mu_phi = tree["ScoutingMuonVtx_phi"].array(entry_stop=max_events)
     mu_dxy = tree["ScoutingMuonVtx_trk_dxy"].array(entry_stop=max_events)
     mu_btag = ak.zeros_like(mu_pt)  # no b-tag for muons
+    # Using dtype that accomodates well true/false values when converted to torch
     mu_has_dxy  = ak.ones_like(mu_pt,  dtype=np.int8)  # 1
     mu_has_btag = ak.zeros_like(mu_pt, dtype=np.int8)  # 0
     muons = ak.zip({"pt": mu_pt, "eta": mu_eta, "phi": mu_phi, "dxy": mu_dxy, "btag": mu_btag, "has_dxy": mu_has_dxy, "has_btag": mu_has_btag})
@@ -98,12 +110,23 @@ def gather_particles(tree: uproot.TTree, max_events: int = -1) -> tuple[ak.Array
 
     return combined["pt"], combined["eta"], combined["phi"], combined["dxy"], combined["btag"], combined["has_dxy"], combined["has_btag"]    
 
-def process_pfcands(combined: ak.Array, label: int, n_objects: int = 200) -> torch.Tensor:
+def process_pfcands(
+        combined: ak.Array, 
+        label: int, 
+        n_objects: int = 200, 
+        sk_cell_size: Union[float, None] = None,
+        sort_by_pt: bool = False,
+    ) -> torch.Tensor:
+
+    if sort_by_pt:
+        logger.info("Sorting PF candidates by pt")
+        combined = combined[ak.argsort(combined.pt, axis=1, ascending=False)]
+
     counts = ak.num(combined.pt, axis=1)
     clipped_events = counts > n_objects
     if ak.any(clipped_events):
         lost = int(ak.sum(counts[clipped_events] - n_objects))
-        warnings.warn(f"{int(ak.sum(clipped_events))} events clipped; {lost} particles lost. Increase n_objects to avoid this.")
+        logger.warning(f"{int(ak.sum(clipped_events))} events clipped; {lost} particles lost. Increase n_objects to avoid this.")
     padded = ak.pad_none(combined, n_objects, axis=1, clip=True)
     array = np.stack(
         [ak.to_numpy(padded[field]) for field in padded.fields],
@@ -111,37 +134,46 @@ def process_pfcands(combined: ak.Array, label: int, n_objects: int = 200) -> tor
     )
     tensor = torch.tensor(array, dtype=torch.float32)
     label_tensor = torch.full((tensor.shape[0], n_objects, 1), label, dtype=torch.float32)
-    return torch.cat([tensor, label_tensor], dim=-1) 
 
-def gather_pfcands(tree: uproot.TTree, max_events: int = -1) -> tuple[ak.Array, ak.Array, ak.Array, ak.Array]:
+    if sk_cell_size is not None:
+        tensor = softkill(tensor, cell_size=sk_cell_size)
+
+    return torch.cat([tensor, label_tensor], dim=-1)
+
+def gather_pfcands(tree: uproot.TTree, max_events: int = -1) -> ak.Array:
     """Return per-event tensors of PF candidates"""
-    pfcand_pt = tree["ScoutingParticle_pt"].array(entry_stop=max_events)
-    pfcand_eta = tree["ScoutingParticle_eta"].array(entry_stop=max_events)
-    pfcand_phi = tree["ScoutingParticle_phi"].array(entry_stop=max_events)
-    pfcand_dxy = tree["ScoutingParticle_dxy"].array(entry_stop=max_events)
 
-    combined = ak.concatenate(
+    branches = tree.arrays(
         [
-            ak.zip(
-                {
-                    "pt": pfcand_pt,
-                    "eta": pfcand_eta,
-                    "phi": pfcand_phi,
-                    "dxy": pfcand_dxy,
-                }
-            ),
-        ],
-        axis=1,
+            "ScoutingParticle_pt",
+            "ScoutingParticle_eta",
+            "ScoutingParticle_phi",
+            "ScoutingParticle_dxy",
+            "ScoutingParticle_dxysig",
+            "ScoutingParticle_pdgId",
+        ], entry_stop=max_events
     )
+
+    combined = ak.zip(
+        {ftr_name: branches["ScoutingParticle_" + ftr_name] for ftr_name in ["pt", "eta", "phi", "dxy", "dxysig", "pdgId"]}
+    )
+
     return combined
 
 def main(cfg: data_config, overwrite: bool = False):
     """Convert one or more ROOT files to fixed-shape PyTorch tensors and save train/test splits."""
+    # Make logs directory
+    os.makedirs(os.path.join(os.getcwd(), "logs"), exist_ok=True)
+
     sample_dir = Path(cfg["sample_dir"]).expanduser()
     redir = cfg.get("redir", "")
     n_objects = cfg.get("n_objects", 200)
     nevents_per_class = cfg.get("nevents_per_class", -1)
-    pfcands = cfg.get("pfcands", False)
+    pfcands = cfg.get("pfcands", True)
+    sk_cell_size = cfg.get("sk_spacing", None)
+    sort_by_pt = cfg.get("sort_by_pt", False)
+    logger.info(f"PFCands mode: {pfcands}")
+    logger.info(f"Soft-kill cell size: {sk_cell_size}")
 
     tensors = {}
     file_label_tuples = cfg.get_file_label_map()
@@ -168,6 +200,8 @@ def main(cfg: data_config, overwrite: bool = False):
                     gather_pfcands(tree, max_events=n_events_left),
                     label=label,
                     n_objects=n_objects,
+                    sk_cell_size=cfg.get("sk_spacing", None),
+                    sort_by_pt=sort_by_pt,
                 )
                 
             tensors[label] = tensors.get(label, []) + [event_tensor]
@@ -183,16 +217,17 @@ def main(cfg: data_config, overwrite: bool = False):
             class_tensors[label] = class_tensors[label][:nevents_per_class]
 
     total_num_events = sum(tensor.shape[0] for tensor in class_tensors.values())
-    print("Class event counts:")
+    logger.info("Class event counts:")
     for label in class_tensors:
-        print(f"  Label {label}: {class_tensors[label].shape[0]} events ({round(class_tensors[label].shape[0] / total_num_events * 100, 2)}%)")
+        logger.info(f"  Label {label}: {class_tensors[label].shape[0]} events ({round(class_tensors[label].shape[0] / total_num_events * 100, 2)}%)")
 
     full_tensor = torch.cat([class_tensors[label] for label in class_tensors], dim=0)
+    full_tensor = torch.nan_to_num(full_tensor, nan=0.0, posinf=0.0, neginf=0.0)
     full_tensor = full_tensor[torch.randperm(full_tensor.shape[0])] # Randomize order
 
     output_prefix = cfg.get_ds_name()
     if output_prefix == "":
-        warnings.warn("Dataset name not found in config; using default 'embedding_hlt_ssl'.")
+        logger.warning("Dataset name not found in config; using default 'embedding_hlt_ssl'.")
         output_prefix = "embedding_hlt_ssl"
 
     out_path = Path(cfg.get("out_path", "./")).expanduser()
@@ -205,8 +240,20 @@ def main(cfg: data_config, overwrite: bool = False):
         file_exists = train_fname.exists() or test_fname.exists()
         if file_exists and not overwrite:
             raise FileExistsError(f"Output files with prefix {output_prefix} already exist in {os.fspath(out_path)}. Use --overwrite to overwrite.")
-        torch.save(full_tensor[:split_idx], os.fspath(train_fname))
-        torch.save(full_tensor[split_idx:], os.fspath(test_fname))
+        train_tensor = full_tensor[:split_idx]
+        test_tensor = full_tensor[split_idx:]
+        
+        n_events_per_class_train = torch.bincount(train_tensor[:, 0, -1].to(torch.int64))
+        n_events_per_class_test = torch.bincount(test_tensor[:, 0, -1].to(torch.int64))
+        logger.info("Train class event counts:")
+        for i in range(len(n_events_per_class_train)):
+            logger.info(f"  Label {i}: {n_events_per_class_train[i]} events ({round(n_events_per_class_train[i].item() / train_tensor.shape[0] * 100, 2)}%)")
+        logger.info("Test class event counts:")
+        for i in range(len(n_events_per_class_test)):
+            logger.info(f"  Label {i}: {n_events_per_class_test[i]} events ({round(n_events_per_class_test[i].item() / test_tensor.shape[0] * 100, 2)}%)")
+
+        torch.save(train_tensor, os.fspath(train_fname))
+        torch.save(test_tensor, os.fspath(test_fname))
     else:
         full_fname = out_path / f"{output_prefix}.pt"
         if not overwrite:
@@ -221,5 +268,15 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     cfg = data_config(args.config)
+
+    log_filename = f"logs/converterHLT_{cfg.get_ds_name()}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+    file_handler = logging.FileHandler(log_filename)
+    file_handler.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
+
+    # Log something
+    logger.info(f"Starting conversion with config: {args.config}")
 
     main(cfg, overwrite=args.overwrite)
