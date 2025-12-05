@@ -3,9 +3,10 @@ import math
 import torch
 from torch.utils.data import DataLoader
 from sklearn.model_selection import train_test_split
-from embedding.dataloader import PFCandsDataset, PUPPIDataset
 import torch.nn.functional as F
 from torch.optim.lr_scheduler import LambdaLR
+from embedding.dataloader import PFCandsDataset, PUPPIDataset
+from embedding.utils.data_utils import delta_r_from_normalized
 
 class EarlyStopping:
     """
