@@ -10,7 +10,7 @@ from embedding.models import TransformerEncoder, Projector
 from embedding.utils.data_utils import compute_normalization_constants, compute_pfcands_norm_consts
 from embedding.training import make_train_val_split, build_train_val_loaders, train_epoch, validate_epoch, EarlyStopping, cosine_schedule_with_warmup
 from embedding.utils.cfg_handler import train_config, data_config
-from embedding.utils.data_utils import compute_class_weights, PDGIDs
+from embedding.utils.data_utils import compute_class_weights, load_data, PDGIDs
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -47,17 +47,8 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config):
 
 
     # Load and clean data
-    data = torch.load(data_path, map_location = device)
-    data = torch.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0) # added this line to handle NaNs/Infs
-    if not torch.isfinite(data).all():
-        raise ValueError("Loaded tensor contains NaNs or Infs") #just for debugging!
-    feature_block = data[..., :-1]
-    label_block = data[:, 0, -1].long()
+    feature_block, label_block = load_data(data_path, map_location=device)
     num_classes = int(label_block.max().item()) + 1
-
-    finite_feat = feature_block[torch.isfinite(feature_block)]
-    if finite_feat.numel() == 0:
-        raise ValueError("feature_block has no finite values")
 
     # Split data and build loaders
     X_tr, y_tr, X_val, y_val, _, _ = make_train_val_split(feature_block, label_block, val_size=val_split)
