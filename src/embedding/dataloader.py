@@ -98,6 +98,16 @@ class PUPPIDataset(torch.utils.data.Dataset):
             return feat, mask
 
 class PFCandsDataset(torch.utils.data.Dataset):
+    """
+    x: [N, F] = [pt, eta, phi, dxy, dxysig, pdgId_onehot...]
+    - pt:   log1p w/ min-max normalization
+    - eta:  min-max normalized
+    - phi:  min-max normalized
+    - dxy:  regularized for charged, else 0
+    - dxysig: regularized for charged, else 0
+    - pdgId: one-hot encoding over available PDGIDs (see: https://tinyurl.com/55sct6w4)
+    Padding (pt==0) rows are zeroed.
+    """
     def __init__(
             self, 
             data: torch.Tensor, 
@@ -122,23 +132,12 @@ class PFCandsDataset(torch.utils.data.Dataset):
 
     def _pdgId_2_onehot(self) -> torch.Tensor:
         """Convert pdgId tensor to one-hot encoding and replace pdgId column with one-hot encoding."""
-        pdgId_tensor = self.data[:, :, 5].long()  # [N]
+        pdgId_tensor = self.data[:, :, 5].long()  # [B, N]
         avail_pdgIds = torch.tensor(PDGIDs, device=pdgId_tensor.device)
-        one_hot = (pdgId_tensor.unsqueeze(-1) == avail_pdgIds).float()  # [N, num_pdgIds] boolean
+        one_hot = (pdgId_tensor.unsqueeze(-1) == avail_pdgIds).float()  # [B, N, num_pdgIds]
         return one_hot
 
     def normalize(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        x: [P, 7] = [pt, eta, phi, dxy, dxsig, pdgId]
-        Returns: [P, 7] with normalized/scaled values and flags kept as channels.
-        - pt:   log1p + min–max (train-split stats)
-        - eta:  min–max
-        - phi:  wrapped to (-pi, pi] then scaled to [0,1]
-        - dxy:  min–max where defined (has_dxy), else 0
-        - dxsig: min–max where defined (has_dxsig), else 0
-        - pdgId: one-hot encoded
-        Padding (pt==0) rows are zeroed.
-        """
 
         pt_raw   = x[:, 0]
         eta_raw  = x[:, 1]
@@ -153,7 +152,7 @@ class PFCandsDataset(torch.utils.data.Dataset):
         dxy = torch.zeros_like(dxy_raw)
         dxysig = torch.zeros_like(dxsig_raw)
 
-        valid = pt_raw > 0 #!!!
+        valid = pt_raw > 0
         charged = (
             pdgId[:, PDGIDs.index(11)   ] + 
             pdgId[:, PDGIDs.index(13)   ] + 
