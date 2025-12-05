@@ -206,10 +206,15 @@ def clean_data(data: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     data = torch.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
     if not torch.isfinite(data).all():
         raise ValueError("Input data contains NaNs/Infs that could not be cleaned.")
-    feature_block = data[:, :, :7]
+    feature_block = data[..., :-1]
     label_block = data[:, 0, -1].long()
 
     finite_feat = feature_block[torch.isfinite(feature_block)]
     if finite_feat.numel() == 0:
         raise ValueError("feature_block has no finite values after cleaning.")
     return feature_block, label_block
+
+def load_data(path: str, map_location: torch.device, max_events=-1) -> tuple[torch.Tensor, torch.Tensor]:
+    data = torch.load(path, map_location=map_location)
+    data = data[:max_events] if max_events > 0 else data
+    return clean_data(data)
