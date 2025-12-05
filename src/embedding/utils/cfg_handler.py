@@ -75,6 +75,30 @@ class data_config:
                 for fname in fnames:
                     file_label_tuples.append((fname, cls_label))
         return file_label_tuples
+    
+    def get_name_label_map(self) -> list[tuple[str, int]]:
+        """Retrieve list of (sample_name, class_label) tuples from the config."""
+        samples = self.cfg.get("data_processing", {}).get("samples", [])
+        if not samples:
+            raise ValueError("Samples configuration not found in the config file.")
+
+        file_name_dict = {}
+        for cls_label, sample_dict in enumerate(samples):
+            name = list(sample_dict.keys())[0]
+            file_name_dict[name] = cls_label
+        return file_name_dict
+    
+    def get_label_name_map(self) -> dict[int, str]:
+        """Retrieve dictionary mapping class_label to sample_name from the config."""
+        samples = self.cfg.get("data_processing", {}).get("samples", [])
+        if not samples:
+            raise ValueError("Samples configuration not found in the config file.")
+
+        label_name_dict = {}
+        for cls_label, sample_dict in enumerate(samples):
+            name = list(sample_dict.keys())[0]
+            label_name_dict[cls_label] = name
+        return label_name_dict
 
     def get_ds_name(self) -> str:
         """Retrieve dataset name from configuration."""
