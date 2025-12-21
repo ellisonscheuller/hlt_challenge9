@@ -1,24 +1,28 @@
-import math
-from typing import Union
 import torch
+from typing import Union
 
-PDGIDs = [
-    211, # h, charged hadrons
-    11,  # e
-    13,  # mu
-    -11,
-    -13,
-    -211, # First 6 are charged particles
-    22,  # gamma
-    130, # h0
-    1,   # h_HF, HF tower identified as a hadron
-    2,   # egamma_HF, HF tower identified as an EM particle
-    # 0,   # X, undefined
-]
+EPS = 1e-6
 
 def ensure_finite(name, tensor):
     if not torch.isfinite(tensor).all():
         raise ValueError(f"{name} has NaNs/Infs")
+
+def clean_data(data: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    data = torch.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+    if not torch.isfinite(data).all():
+        raise ValueError("Input data contains NaNs/Infs that could not be cleaned.")
+    feature_block = data[..., :-1]
+    label_block = data[:, 0, -1].long()
+
+    finite_feat = feature_block[torch.isfinite(feature_block)]
+    if finite_feat.numel() == 0:
+        raise ValueError("feature_block has no finite values after cleaning.")
+    return feature_block, label_block
+
+def load_data(path: str, map_location: torch.device, max_events=-1) -> tuple[torch.Tensor, torch.Tensor]:
+    data = torch.load(path, map_location=map_location)
+    data = data[:max_events] if max_events > 0 else data
+    return clean_data(data)
 
 def compute_class_weights(label_block: torch.Tensor, setting: Union[None, str, list] = None) -> torch.Tensor:
     """Compute class weights inversely proportional to class frequencies"""
@@ -95,7 +99,7 @@ def compute_delta_r(x):
     delta_eta = eta.unsqueeze(2) - eta.unsqueeze(1)  
     delta_phi = phi.unsqueeze(2) - phi.unsqueeze(1)  
 
-    delta_phi = (delta_phi + math.pi) % (2 * math.pi) - math.pi
+    delta_phi = (delta_phi + torch.pi) % (2 * torch.pi) - torch.pi
 
     delta_r = torch.sqrt(delta_eta ** 2 + delta_phi ** 2) 
     delta_r = delta_r.unsqueeze(-1)  
@@ -114,9 +118,9 @@ def delta_r_from_normalized(x, norm_constants):
 
     # denormalize
     x_phys[:, :, 1] = x[:, :, 1] * (eta_max - eta_min) + eta_min
-    x_phys[:, :, 2] = x[:, :, 2] * (2 * math.pi) - math.pi
+    x_phys[:, :, 2] = x[:, :, 2] * (2 * torch.pi) - torch.pi
     # ensure in [-pi, pi]
-    x_phys[:, :, 2] = (x_phys[:, :, 2] + math.pi) % (2 * math.pi) - math.pi
+    x_phys[:, :, 2] = (x_phys[:, :, 2] + torch.pi) % (2 * torch.pi) - torch.pi
 
     return compute_delta_r(x_phys)
 
@@ -162,59 +166,3 @@ def compute_normalization_constants(data):
         'dxy_max': dxy_max
     }
 
-def compute_pfcands_norm_consts(data: torch.Tensor) -> dict:  
-    pt = data[:, :, 0]
-    eta = data[:, :, 1]
-    phi = data[:, :, 2]
-    dxy = data[:, :, 3]
-    dxsig = data[:, :, 4]
-    pdgId = data[:, :, 5]
-
-    valid_pt = pt > 0
-    charged = (pdgId.abs() == 11) | (pdgId.abs() == 13) | (pdgId.abs() == 211)
-    
-    pt_log = torch.log1p(pt[valid_pt])
-    pt_min = pt_log.min()
-    pt_max = pt_log.max()
-    
-    eta_min = eta.min()
-    eta_max = eta.max()
-    
-    phi_min = -torch.pi
-    phi_max = torch.pi
-
-    dxy_mean = dxy[valid_pt & charged].flatten().mean()
-    dxy_std  = dxy[valid_pt & charged].flatten().std()
-
-    dxysig_mean = dxsig[valid_pt & charged].flatten().mean()
-    dxsig_std  = dxsig[valid_pt & charged].flatten().std()
-
-    return {
-        'pt_min': pt_min,
-        'pt_max': pt_max,
-        'eta_min': eta_min,
-        'eta_max': eta_max,
-        'phi_min': phi_min,
-        'phi_max': phi_max, 
-        'dxy_mean': dxy_mean, 
-        'dxy_std': dxy_std,
-        'dxsig_mean': dxysig_mean,
-        'dxsig_std': dxsig_std
-    }
-
-def clean_data(data: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    data = torch.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
-    if not torch.isfinite(data).all():
-        raise ValueError("Input data contains NaNs/Infs that could not be cleaned.")
-    feature_block = data[..., :-1]
-    label_block = data[:, 0, -1].long()
-
-    finite_feat = feature_block[torch.isfinite(feature_block)]
-    if finite_feat.numel() == 0:
-        raise ValueError("feature_block has no finite values after cleaning.")
-    return feature_block, label_block
-
-def load_data(path: str, map_location: torch.device, max_events=-1) -> tuple[torch.Tensor, torch.Tensor]:
-    data = torch.load(path, map_location=map_location)
-    data = data[:max_events] if max_events > 0 else data
-    return clean_data(data)

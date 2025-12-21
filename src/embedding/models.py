@@ -158,7 +158,8 @@ class TransformerEncoder(nn.Module):
             num_layers: int = 4,
             linear_dim: Union[int, None] = None,
             num_tokens: Union[int, None] = None,
-            pairwise: bool = False
+            pre_processor: Union[nn.Module, None] = None,
+            pairwise: bool = False,
         ):
         super().__init__()
         self.input_proj = nn.Linear(num_features, embed_size)
@@ -177,10 +178,12 @@ class TransformerEncoder(nn.Module):
         self.cls_token = nn.Parameter(torch.randn(1, 1, embed_size))
         self.bottleneck = nn.Linear(embed_size, latent_dim)
         self.pairwise = pairwise # bool
+        self.pre_processor = pre_processor
 
     def forward(self, x: torch.Tensor, pairwise_feats: Union[None, torch.Tensor] = None, mask: Union[None, torch.Tensor] = None):
-        B = x.size(0)
-        x = self.input_proj(x)
+        B, N, F = x.shape
+        x = self.pre_processor(x) if self.pre_processor is not None else x # [B, N, F]
+        x = self.input_proj(x) # [B, N, E]
 
         cls_tokens = self.cls_token.expand(B, -1, -1)
         x = torch.cat([cls_tokens, x], dim=1) 
@@ -195,6 +198,7 @@ class TransformerEncoder(nn.Module):
         pairwise_bias = None
         if self.pairwise:
             N = x.size(1)
+            B = x.size(0)
             pairwise_bias = torch.zeros(B, N, N, 1, device=device)
             pairwise_bias[:, 1:, 1:, 0] = pairwise_feats[..., 0]
             
@@ -266,8 +270,7 @@ class MixerBlock(nn.Module):
         return x
 
 class MLPMixer(nn.Module):
-    def __init__(self, num_particles, num_features, num_classes,
-                 num_blocks, token_mlp_dim, channel_mlp_dim, dropout=0.1):
+    def __init__(self, num_particles, num_features, num_classes, num_blocks, token_mlp_dim, channel_mlp_dim, dropout=0.1):
         super().__init__()
         hidden_dim = num_features
         self.mixer_blocks = nn.ModuleList([

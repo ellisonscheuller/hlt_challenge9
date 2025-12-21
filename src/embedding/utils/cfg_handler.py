@@ -1,6 +1,6 @@
 import yaml
 from pathlib import Path
-from typing import Union
+import wandb
 
 class train_config:
     def __init__(self, config_path: str):
@@ -16,20 +16,6 @@ class train_config:
         if not model_name:
             raise ValueError("Model name not found in the config file.")
         return model_name
-    
-    def get_hyperparam(self) -> Union[str, int, float, dict]:
-        """Retrieve hyperparameters configuration."""
-        hyperparam_cfg = self.cfg.get("training", {}).get("hyperparameters", {})
-        if not hyperparam_cfg:
-            raise ValueError("Hyperparameters configuration not found in the config file.")
-        return hyperparam_cfg
-    
-    def get_datacfg(self) -> Union[str, int, float, dict]:
-        """Retrieve data processing configuration."""
-        data_cfg = self.get("data", {})
-        if not data_cfg:
-            raise ValueError("Data configuration not found in the config file.")
-        return data_cfg
     
     def get_hyperparams(self) -> dict:
         """Retrieve hyperparameters dictionary."""
@@ -49,6 +35,28 @@ class train_config:
     def get_entire_cfg(self) -> dict:
         """Retrieve the entire configuration dictionary."""
         return self.cfg
+
+    def hp(self, key: str, default=None):
+        """
+        Sweer-aware hyperparameter getter.
+        Priority:
+        1. wandb.config
+        2. config file hyperparameters
+        3. default value
+        """
+        try:
+            return wandb.config.get(key, self.get_hyperparam(key, default))
+        except Exception:
+            return self.get_hyperparam(key, default)
+        
+    def is_sweep(self) -> bool:
+        """Check if wandb sweep is active."""
+        try:
+            return (wandb.run is not None) and (wandb.run.sweep_id is not None)
+        except Exception:
+            return False
+
+
     
 class data_config:
     def __init__(self, config_path: str):

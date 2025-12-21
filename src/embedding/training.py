@@ -56,17 +56,17 @@ def make_train_val_split(features, y, val_size=0.10, random_state=42, y_are_labe
     return X_tr, y_tr, X_val, y_val, idx_tr, idx_val
 
 def build_train_val_loaders(
-    X_tr, y_tr, X_val, y_val, norm_constants, device, batch_size=2048, augment=False, pfcands=True
+    X_tr, y_tr, X_val, y_val, device, batch_size=2048, pfcands=False
 ):
     """
     Builds DataLoaders. IMPORTANT: pass TRAIN norm_constants to BOTH loaders.
     """
     if pfcands:
-        ds_tr  = PFCandsDataset(X_tr,  y_tr,  norm_constants, device=device, augment=augment)
-        ds_val = PFCandsDataset(X_val, y_val, norm_constants, device=device, augment=False)
+        ds_tr  = PFCandsDataset(X_tr,  y_tr, device)
+        ds_val = PFCandsDataset(X_val, y_val, device)
     else:
-        ds_tr  = PUPPIDataset(X_tr,  y_tr,  norm_constants, device=device, augment=augment)
-        ds_val = PUPPIDataset(X_val, y_val, norm_constants, device=device, augment=False)
+        ds_tr  = PUPPIDataset(X_tr,  y_tr,  device=device)
+        ds_val = PUPPIDataset(X_val, y_val, device=device)
 
     train_loader = DataLoader(ds_tr,  batch_size=batch_size, shuffle=True,  num_workers=0)
     val_loader   = DataLoader(ds_val, batch_size=batch_size, shuffle=False, num_workers=0)
@@ -93,12 +93,10 @@ def train_epoch(
         labels = labels.to(device)
 
         # prepend CLS bit
-        mask = torch.cat(
-            [
-                torch.zeros(mask.size(0), 1, device=mask.device, dtype=torch.bool),
-                mask.bool()
-            ], dim=1
-        )
+        mask = torch.cat([
+            torch.zeros(mask.size(0), 1, device=mask.device, dtype=torch.bool),
+            mask.bool()
+        ], dim=1)
 
         delta_r = delta_r_from_normalized(x, norm_constants) if pairwise else None
 
