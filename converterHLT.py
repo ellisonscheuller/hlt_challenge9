@@ -4,14 +4,15 @@ import logging
 from pathlib import Path
 import os
 from tqdm import tqdm
-from embedding.utils.cfg_handler import data_config, join_remote
-from embedding.utils.data_utils import softkill
 import glob
 import torch
 import numpy as np
 import uproot
 import awkward as ak
 from typing import Union
+
+from embedding.utils.cfg_handler import data_config, join_remote
+from embedding.utils.data_utils import softkill, EPS
 uproot.source.xrootd.XRootDSource.timeout = 480
 
 # Making it possible to log to file as well as to console
@@ -110,8 +111,66 @@ def gather_particles(tree: uproot.TTree, max_events: int = -1) -> tuple[ak.Array
 
     return combined["pt"], combined["eta"], combined["phi"], combined["dxy"], combined["btag"], combined["has_dxy"], combined["has_btag"]    
 
+def construct_missing_features(branches: ak.Array) -> ak.Array:
+    # PF candidates
+    branches["ScoutingParticle_energy"] = np.sqrt(branches["ScoutingParticle_pt"]**2 * np.cosh(branches["ScoutingParticle_eta"])**2)
+    branches["ScoutingParticle_is_pf"] = ak.ones_like(branches["ScoutingParticle_pt"])
+
+    # Electrons
+    branches["ScoutingElectron_energy"] = np.sqrt(branches["ScoutingElectron_pt"]**2 * np.cosh(branches["ScoutingElectron_eta"])**2)
+    branches["ScoutingElectron_dxy"] = -branches["ScoutingElectron_bestTrack_d0"]  # d0 = -dxy
+    branches["ScoutingElectron_dxysig"] = ak.zeros_like(branches["ScoutingElectron_pt"]) # dxysig = 0 since no error provided
+    branches["ScoutingElectron_pdgId"] = branches["ScoutingElectron_bestTrack_charge"] * 11
+    branches["ScoutingElectron_is_pf"] = ak.zeros_like(branches["ScoutingElectron_pt"])
+
+    # Muons
+    branches["ScoutingMuonVtx_energy"] = np.sqrt(branches["ScoutingMuonVtx_pt"]**2 * np.cosh(branches["ScoutingMuonVtx_eta"])**2)
+    branches["ScoutingMuonVtx_dxy"] = branches["ScoutingMuonVtx_trk_dxy"]
+    branches["ScoutingMuonVtx_dxysig"] = branches["ScoutingMuonVtx_trk_dxy"] / (branches["ScoutingMuonVtx_trk_dxyError"] + EPS)
+    branches["ScoutingMuonVtx_pdgId"] = branches["ScoutingMuonVtx_charge"] * 13
+    branches["ScoutingMuonVtx_is_pf"] = ak.zeros_like(branches["ScoutingMuonVtx_pt"])
+
+    return branches
+
+def gather_pfcands(tree: uproot.TTree, max_events: int = -1) -> ak.Array:
+    """Return per-event tensors of PF candidates"""
+
+    branches = tree.arrays([
+        # PF candidates
+        "ScoutingParticle_pt",
+        "ScoutingParticle_eta",
+        "ScoutingParticle_phi",
+        "ScoutingParticle_dxy",
+        "ScoutingParticle_dxysig",
+        "ScoutingParticle_pdgId",
+        # Electrons
+        "ScoutingElectron_pt",
+        "ScoutingElectron_eta",
+        "ScoutingElectron_phi",
+        "ScoutingElectron_bestTrack_d0", # d0 = -dxy based on https://github.com/cms-sw/cmssw/blob/master/SimDataFormats/TrackingAnalysis/interface/TrackingParticle.h
+        "ScoutingElectron_bestTrack_charge", # for pdgId sign
+        # Muons
+        "ScoutingMuonVtx_pt",
+        "ScoutingMuonVtx_eta",
+        "ScoutingMuonVtx_phi",
+        "ScoutingMuonVtx_trk_dxy",
+        "ScoutingMuonVtx_trk_dxyError", # To compute dxysig
+        "ScoutingMuonVtx_charge", # for pdgId sign
+    ], entry_stop=max_events)
+
+    branches = construct_missing_features(branches)
+    branch_prefixes = ["ScoutingParticle_", "ScoutingElectron_", "ScoutingMuonVtx_"]
+    feature_names = ["pt", "eta", "phi", "energy", "dxy", "dxysig", "is_pf", "pdgId"]
+
+    combined = ak.concatenate([
+        ak.zip({ftr_name: branches[prefix + ftr_name] for ftr_name in feature_names})
+        for prefix in branch_prefixes
+    ], axis=1)
+
+    return combined
+
 def process_pfcands(
-        combined: ak.Array, 
+        combined: ak.Array,
         label: int, 
         n_objects: int = 200, 
         sk_cell_size: Union[float, None] = None,
@@ -140,38 +199,18 @@ def process_pfcands(
 
     return torch.cat([tensor, label_tensor], dim=-1)
 
-def gather_pfcands(tree: uproot.TTree, max_events: int = -1) -> ak.Array:
-    """Return per-event tensors of PF candidates"""
-
-    branches = tree.arrays(
-        [
-            "ScoutingParticle_pt",
-            "ScoutingParticle_eta",
-            "ScoutingParticle_phi",
-            "ScoutingParticle_dxy",
-            "ScoutingParticle_dxysig",
-            "ScoutingParticle_pdgId",
-        ], entry_stop=max_events
-    )
-
-    combined = ak.zip(
-        {ftr_name: branches["ScoutingParticle_" + ftr_name] for ftr_name in ["pt", "eta", "phi", "dxy", "dxysig", "pdgId"]}
-    )
-
-    return combined
-
 def main(cfg: data_config, overwrite: bool = False):
     """Convert one or more ROOT files to fixed-shape PyTorch tensors and save train/test splits."""
-    # Make logs directory
+
     os.makedirs(os.path.join(os.getcwd(), "logs"), exist_ok=True)
 
     sample_dir = Path(cfg["sample_dir"]).expanduser()
     redir = cfg.get("redir", "")
-    n_objects = cfg.get("n_objects", 200)
+    n_objects = cfg.get("n_objects", 500)
     nevents_per_class = cfg.get("nevents_per_class", -1)
     pfcands = cfg.get("pfcands", True)
     sk_cell_size = cfg.get("sk_spacing", None)
-    sort_by_pt = cfg.get("sort_by_pt", False)
+    sort_by_pt = cfg.get("sort_by_pt", True)
     logger.info(f"PFCands mode: {pfcands}")
     logger.info(f"Soft-kill cell size: {sk_cell_size}")
 
@@ -188,14 +227,7 @@ def main(cfg: data_config, overwrite: bool = False):
             src = os.fspath(path) if not redir else join_remote(redir, path)
             tree = uproot.open(src)["Events"]
 
-            if not pfcands:
-                pt, eta, phi, dxy, btag, has_dxy, has_btag = gather_particles(tree, max_events=n_events_left)
-                event_tensor = process_particles(
-                    pt, eta, phi, dxy, btag, has_dxy, has_btag, 
-                    label=label, 
-                    n_objects=n_objects,
-                )   
-            else:
+            if pfcands:
                 event_tensor = process_pfcands(
                     gather_pfcands(tree, max_events=n_events_left),
                     label=label,
@@ -203,9 +235,16 @@ def main(cfg: data_config, overwrite: bool = False):
                     sk_cell_size=cfg.get("sk_spacing", None),
                     sort_by_pt=sort_by_pt,
                 )
+
+            else:
+                pt, eta, phi, dxy, btag, has_dxy, has_btag = gather_particles(tree, max_events=n_events_left)
+                event_tensor = process_particles(
+                    pt, eta, phi, dxy, btag, has_dxy, has_btag, 
+                    label=label, 
+                    n_objects=n_objects,
+                )  
                 
             tensors[label] = tensors.get(label, []) + [event_tensor]
-
             n_events_left -= event_tensor.shape[0]
             if n_events_left <= 0:
                 break
@@ -227,8 +266,8 @@ def main(cfg: data_config, overwrite: bool = False):
 
     output_prefix = cfg.get_ds_name()
     if output_prefix == "":
-        logger.warning("Dataset name not found in config; using default 'embedding_hlt_ssl'.")
         output_prefix = "embedding_hlt_ssl"
+        logger.warning(f"Dataset name not found in config; using default {output_prefix}.")
 
     out_path = Path(cfg.get("out_path", "./")).expanduser()
     split = cfg.get("split", None)
