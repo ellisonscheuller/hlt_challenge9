@@ -111,24 +111,38 @@ def gather_particles(tree: uproot.TTree, max_events: int = -1) -> tuple[ak.Array
 
     return combined["pt"], combined["eta"], combined["phi"], combined["dxy"], combined["btag"], combined["has_dxy"], combined["has_btag"]    
 
-def construct_missing_features(branches: ak.Array) -> ak.Array:
+def construct_pf_features(branches: ak.Array) -> ak.Array:
+    """
+    Branches:
+        - pt
+        - eta
+        - phi
+        - dxy
+        - dxysig
+        - pdgId (includes sign for charge)
+        - is_pf
+    """
+
     # PF candidates
-    branches["ScoutingParticle_energy"] = np.sqrt(branches["ScoutingParticle_pt"]**2 * np.cosh(branches["ScoutingParticle_eta"])**2)
     branches["ScoutingParticle_is_pf"] = ak.ones_like(branches["ScoutingParticle_pt"])
 
-    # Electrons
-    branches["ScoutingElectron_energy"] = np.sqrt(branches["ScoutingElectron_pt"]**2 * np.cosh(branches["ScoutingElectron_eta"])**2)
+    # ScoutingMuonNoVtx
+    branches["ScoutingMuonNoVtx_dxy"] = branches["ScoutingMuonNoVtx_trk_dxy"]
+    branches["ScoutingMuonNoVtx_dxysig"] = branches["ScoutingMuonNoVtx_trk_dxy"] / (branches["ScoutingMuonNoVtx_trk_dxyError"] + EPS)
+    branches["ScoutingMuonNoVtx_pdgId"] = branches["ScoutingMuonNoVtx_charge"] * 13
+    branches["ScoutingMuonNoVtx_is_pf"] = ak.zeros_like(branches["ScoutingMuonNoVtx_pt"])
+
+    # ScoutingElectron
     branches["ScoutingElectron_dxy"] = -branches["ScoutingElectron_bestTrack_d0"]  # d0 = -dxy
     branches["ScoutingElectron_dxysig"] = ak.zeros_like(branches["ScoutingElectron_pt"]) # dxysig = 0 since no error provided
     branches["ScoutingElectron_pdgId"] = branches["ScoutingElectron_bestTrack_charge"] * 11
     branches["ScoutingElectron_is_pf"] = ak.zeros_like(branches["ScoutingElectron_pt"])
 
-    # Muons
-    branches["ScoutingMuonVtx_energy"] = np.sqrt(branches["ScoutingMuonVtx_pt"]**2 * np.cosh(branches["ScoutingMuonVtx_eta"])**2)
-    branches["ScoutingMuonVtx_dxy"] = branches["ScoutingMuonVtx_trk_dxy"]
-    branches["ScoutingMuonVtx_dxysig"] = branches["ScoutingMuonVtx_trk_dxy"] / (branches["ScoutingMuonVtx_trk_dxyError"] + EPS)
-    branches["ScoutingMuonVtx_pdgId"] = branches["ScoutingMuonVtx_charge"] * 13
-    branches["ScoutingMuonVtx_is_pf"] = ak.zeros_like(branches["ScoutingMuonVtx_pt"])
+    # ScoutingPhoton
+    branches["ScoutingPhoton_dxy"] = ak.zeros_like(branches["ScoutingPhoton_pt"])
+    branches["ScoutingPhoton_dxysig"] = ak.zeros_like(branches["ScoutingPhoton_pt"])
+    branches["ScoutingPhoton_pdgId"] = ak.ones_like(branches["ScoutingPhoton_pt"]) * 22
+    branches["ScoutingPhoton_is_pf"] = ak.zeros_like(branches["ScoutingPhoton_pt"])
 
     return branches
 
@@ -143,29 +157,50 @@ def gather_pfcands(tree: uproot.TTree, max_events: int = -1) -> ak.Array:
         "ScoutingParticle_dxy",
         "ScoutingParticle_dxysig",
         "ScoutingParticle_pdgId",
+        # Muons No Vtx
+        "ScoutingMuonNoVtx_pt",
+        "ScoutingMuonNoVtx_eta",
+        "ScoutingMuonNoVtx_phi",
+        "ScoutingMuonNoVtx_trk_dxy",
+        "ScoutingMuonNoVtx_trk_dxyError",
+        "ScoutingMuonNoVtx_charge",
         # Electrons
         "ScoutingElectron_pt",
         "ScoutingElectron_eta",
         "ScoutingElectron_phi",
-        "ScoutingElectron_bestTrack_d0", # d0 = -dxy based on https://github.com/cms-sw/cmssw/blob/master/SimDataFormats/TrackingAnalysis/interface/TrackingParticle.h
-        "ScoutingElectron_bestTrack_charge", # for pdgId sign
-        # Muons
-        "ScoutingMuonVtx_pt",
-        "ScoutingMuonVtx_eta",
-        "ScoutingMuonVtx_phi",
-        "ScoutingMuonVtx_trk_dxy",
-        "ScoutingMuonVtx_trk_dxyError", # To compute dxysig
-        "ScoutingMuonVtx_charge", # for pdgId sign
+        "ScoutingElectron_bestTrack_d0", # d0 = -dxy
+        "ScoutingElectron_bestTrack_charge",
+        # Photons
+        "ScoutingPhoton_pt",
+        "ScoutingPhoton_eta",
+        "ScoutingPhoton_phi",
     ], entry_stop=max_events)
 
-    branches = construct_missing_features(branches)
-    branch_prefixes = ["ScoutingParticle_", "ScoutingElectron_", "ScoutingMuonVtx_"]
-    feature_names = ["pt", "eta", "phi", "energy", "dxy", "dxysig", "is_pf", "pdgId"]
+    branches = construct_pf_features(branches)
+
+    branch_prefixes = [
+        "ScoutingParticle_",
+        "ScoutingMuonNoVtx_",
+        "ScoutingElectron_",
+        "ScoutingPhoton_",
+    ]
+    feature_names = [
+        "pt", 
+        "eta", 
+        "phi", 
+        "dxy", 
+        "dxysig",
+        "is_pf",
+        "pdgId",
+    ]
 
     combined = ak.concatenate([
         ak.zip({ftr_name: branches[prefix + ftr_name] for ftr_name in feature_names})
         for prefix in branch_prefixes
     ], axis=1)
+
+    # Log name of fields in combiend ak arr
+    logger.info("PF candidate fields: " + ", ".join(combined.fields))
 
     return combined
 

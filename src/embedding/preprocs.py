@@ -1,6 +1,5 @@
 import torch
 import torch.nn as nn
-from typing import Union
 from embedding.utils.data_utils import EPS
 
 class PFPreProcessor(nn.Module):
@@ -17,7 +16,7 @@ class PFPreProcessor(nn.Module):
             2    # egamma_HF, HF tower identified as an EM particle
         ]
         self.register_buffer("avail_pdgIds", torch.tensor(PDGIDs, dtype=torch.long))
-        self.num_features_cont = 7 # pt, eta, phi_cos, phi_sin, energy, dxy, dxysig
+        self.num_features_cont = 6 # pt, eta, phi, energy, dxy, dxysig
         self.num_features_disc = 2 + len(self.avail_pdgIds) # is_pf, charge, pdgId(one-hot)
         self.num_features = self.num_features_cont + self.num_features_disc
         self.batch_norm = nn.BatchNorm1d(self.num_features_cont)
@@ -29,28 +28,28 @@ class PFPreProcessor(nn.Module):
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
-        x: [B, N, 8] = [pt, eta, phi, energy, dxy, dxysig, is_pf, pdgId]
+        x: [B, N, 8] = [pt, eta, phi, dxy, dxysig, is_pf, pdgId]
         Returns: [B, N, 8 + num_pdgIds] with normalized/scaled values and one-hot pdgId.
         - pt:        log(pt / sum_pt) per event
         - eta:       kept as is
         - phi:       kept as is
-        - energy:    log(energy / sum_energy) per event
         - dxy:       tanh(dxy)
         - dxysig:    kept as is
-        - is_pf:     kept as is (0/1)
+        - energy:    log(energy / sum_energy) per event
         - charge:    derived from pdgId: +1/-1 for e, mu, pi; 0 else
+        - is_pf:     kept as is (0/1)
         - pdgId:     one-hot encoded absolute pdgId from available list
         Padding (pt==0) rows are zeroed.
         Continuous features are batch-normalized.
         """
+
         pt_raw = x[..., 0]
         eta_raw = x[..., 1]
         phi_raw = x[..., 2]
-        energy_raw = x[..., 3]
-        dxy_raw = x[..., 4]
-        dxysig_raw = x[..., 5]
-        is_pf_raw = x[..., 6]
-        pdgId_raw = x[..., 7]
+        dxy_raw = x[..., 3]
+        dxysig_raw = x[..., 4]
+        is_pf_raw = x[..., 5]
+        pdgId_raw = x[..., 6]
 
         valid = pt_raw > 0 # [B, N]
         
@@ -62,8 +61,9 @@ class PFPreProcessor(nn.Module):
             dxy = torch.where(valid, dxy_raw, torch.zeros_like(dxy_raw))
             dxy[valid] = torch.tanh(dxy_raw[valid])
             
-            energy = torch.where(valid, energy_raw, torch.zeros_like(energy_raw))
-            energy = energy / (energy.sum(dim=-1, keepdim=True) + EPS)
+            energy = torch.zeros_like(pt_raw)
+            energy[valid] = torch.abs(pt_raw * torch.cosh(eta_raw))[valid]
+            energy = energy / (energy.sum(dim=-1, keepdim=True) + EPS) # E -> E fraction
             energy[valid] = torch.log(energy[valid]) 
 
             pos = (pdgId_raw == 11) | (pdgId_raw == 13) | (pdgId_raw == 211)
@@ -71,22 +71,18 @@ class PFPreProcessor(nn.Module):
             charge = torch.zeros_like(valid, dtype=torch.float)
             charge[valid & pos] = 1.0
             charge[valid & neg] = -1.0
-
-            phi_cos = torch.cos(phi_raw)
-            phi_sin = torch.sin(phi_raw)
             
             pdgId_onehot = self.pdgId_to_onehot(pdgId_raw)
             
             x_proc = torch.cat([
                 pt.unsqueeze(-1),
                 eta_raw.unsqueeze(-1),
-                phi_cos.unsqueeze(-1),
-                phi_sin.unsqueeze(-1),
-                energy.unsqueeze(-1),
+                phi_raw.unsqueeze(-1),
                 dxy.unsqueeze(-1),
                 dxysig_raw.unsqueeze(-1),
                 is_pf_raw.unsqueeze(-1),
-                charge.unsqueeze(-1),
+                energy.unsqueeze(-1), # Computed
+                charge.unsqueeze(-1), # Computed
                 pdgId_onehot
             ], dim=-1)
 
