@@ -16,8 +16,8 @@ class PFPreProcessor(nn.Module):
             2    # egamma_HF, HF tower identified as an EM particle
         ]
         self.register_buffer("avail_pdgIds", torch.tensor(PDGIDs, dtype=torch.long))
-        self.num_features_cont = 6 # pt, eta, phi, energy, dxy, dxysig
-        self.num_features_disc = 2 + len(self.avail_pdgIds) # is_pf, charge, pdgId(one-hot)
+        self.num_features_cont = 6 # pt, eta, phi, dxy, dxysig, energy
+        self.num_features_disc = 2 + len(self.avail_pdgIds) # is_pf, charge(from pdgId sign), pdgId(one-hot)
         self.num_features = self.num_features_cont + self.num_features_disc
         self.batch_norm = nn.BatchNorm1d(self.num_features_cont)
 
@@ -80,9 +80,10 @@ class PFPreProcessor(nn.Module):
                 phi_raw.unsqueeze(-1),
                 dxy.unsqueeze(-1),
                 dxysig_raw.unsqueeze(-1),
-                is_pf_raw.unsqueeze(-1),
                 energy.unsqueeze(-1), # Computed
+                # Next ones NOT are not continuous, so NOT fed to batch norm layer.
                 charge.unsqueeze(-1), # Computed
+                is_pf_raw.unsqueeze(-1),
                 pdgId_onehot
             ], dim=-1)
 
