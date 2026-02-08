@@ -7,6 +7,8 @@ plots/
 logs/
 nbs/
 data/
+*.egg-info/
+*.code-workspace
 *.log
 *.png
 *.pdf
