@@ -246,8 +246,13 @@ def main(cfg: data_config, overwrite: bool = False):
     pfcands = cfg.get("pfcands", True)
     sk_cell_size = cfg.get("sk_spacing", None)
     sort_by_pt = cfg.get("sort_by_pt", True)
+    store_by_class = cfg.get("store_by_class", False)
+    split = cfg.get("split", None)
     logger.info(f"PFCands mode: {pfcands}")
     logger.info(f"Soft-kill cell size: {sk_cell_size}")
+
+    if split and store_by_class:
+        raise ValueError("Cannot use both split and store_by_class options at the same time.")
 
     tensors = {}
     file_label_tuples = cfg.get_file_label_map()
@@ -305,9 +310,10 @@ def main(cfg: data_config, overwrite: bool = False):
         logger.warning(f"Dataset name not found in config; using default {output_prefix}.")
 
     out_path = Path(cfg.get("out_path", "./")).expanduser()
-    split = cfg.get("split", None)
     os.makedirs(out_path, exist_ok=True)
+
     if split is not None:
+        # One file per train/test split, each w/ mixed classes
         split_idx = int(cfg.get("split", 0.8) * full_tensor.shape[0])
         train_fname = out_path / f"{output_prefix}_train.pt"
         test_fname = out_path / f"{output_prefix}_test.pt"
@@ -328,7 +334,18 @@ def main(cfg: data_config, overwrite: bool = False):
 
         torch.save(train_tensor, os.fspath(train_fname))
         torch.save(test_tensor, os.fspath(test_fname))
+    elif store_by_class:
+        # One file per class
+        label_name_map = cfg.get_label_name_map()
+        for label, name in label_name_map.items():
+            full_fname = out_path / f"{output_prefix}_{name}_testds.pt"
+            if not overwrite and full_fname.exists():
+                raise FileExistsError(f"Output file with prefix {output_prefix}_{name}_testds.pt already exists in {os.fspath(out_path)}. Use --overwrite to overwrite.")
+            event_labels = full_tensor[:, 0, -1].to(torch.int64)
+            class_tensor = full_tensor[event_labels == int(label)]
+            torch.save(class_tensor, os.fspath(full_fname))
     else:
+        # All classes mixed in one file
         full_fname = out_path / f"{output_prefix}.pt"
         if not overwrite:
             if full_fname.exists():
@@ -350,7 +367,6 @@ if __name__ == "__main__":
     file_handler.setFormatter(formatter)
     logger.addHandler(file_handler)
 
-    # Log something
     logger.info(f"Starting conversion with config: {args.config}")
 
     main(cfg, overwrite=args.overwrite)
