@@ -1,7 +1,7 @@
 import torch
 from typing import Union
 
-EPS = 1e-6
+EPS = 1e-4
 
 def ensure_finite(name, tensor):
     if not torch.isfinite(tensor).all():
@@ -14,9 +14,9 @@ def clean_data(data: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     feature_block = data[..., :-1]
     label_block = data[:, 0, -1].long()
 
-    finite_feat = feature_block[torch.isfinite(feature_block)]
-    if finite_feat.numel() == 0:
+    if not torch.isfinite(feature_block).any():
         raise ValueError("feature_block has no finite values after cleaning.")
+
     return feature_block, label_block
 
 def load_data(path: str, map_location: torch.device, max_events=-1) -> tuple[torch.Tensor, torch.Tensor]:
@@ -41,7 +41,7 @@ def compute_class_weights(label_block: torch.Tensor, setting: Union[None, str, l
     class_counts = torch.bincount(label_block)
     total_samples = label_block.size(0)
     num_classes = class_counts.size(0)
-    class_weights = total_samples / ((class_counts.float() + 1e-6) * num_classes)
+    class_weights = total_samples / ((class_counts.float() + EPS) * num_classes)
     class_weights = class_weights / class_weights.sum()
     return class_weights
 

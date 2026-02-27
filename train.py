@@ -4,11 +4,10 @@ import datetime
 import os
 import logging
 import argparse
+import importlib
 import wandb
-from embedding.loss import InfoNCELoss
 from embedding.models import TransformerEncoder, Projector
-from embedding.preprocs import PFPreProcessor, PUPPIPreProcessor
-from embedding.training import make_train_val_split, build_train_val_loaders, train_epoch, validate_epoch, EarlyStopping, cosine_schedule_with_warmup
+from embedding.training import make_train_val_split, build_train_val_loaders, train_epoch, validate_epoch, EarlyStopping, cosine_schedule_with_warmup, cosine_constrastive_schedule
 from embedding.utils.data_utils import compute_normalization_constants
 from embedding.utils.cfg_handler import train_config, data_config
 from embedding.utils.data_utils import compute_class_weights, load_data
@@ -27,7 +26,7 @@ formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
 file_handler.setFormatter(formatter)
 logger.addHandler(file_handler)
 
-def main(data_path: str, cfg: train_config, cfg_data: data_config):
+def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bool = False):
 
     run = wandb.init(
         project="embedding_hlt", 
@@ -49,6 +48,9 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config):
     pairwise = cfg.get_trdata_cfg("pairwise", False)
     class_weights_setting = cfg_data.get("class_weights", None)
     pfcands = cfg_data.get("pfcands", True)
+    contrast_loss = cfg.hp("contrast_loss", "InfoNCELoss")
+    preproc_type = cfg.get_trdata_cfg("preproc_type", "PFPreProcessor")
+    mixed_prec = cfg.hp("mixed_prec", False)
 
     # Sweepable
     num_heads = cfg.hp("num_heads", 8)
@@ -57,14 +59,32 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config):
     latent_dim = cfg.hp("latent_dim", 6)
     proj_dim = cfg.hp("proj_dim", 12)
     linear_dim = cfg.hp("linear_dim", None)
-    infonce_temp = cfg.hp("InfoNCE_temp", 0.05)
-    contrastive_weight = cfg.hp("contrastive_weight", 0.05)
+    contrast_temp = cfg.hp("contrast_temp", 0.07)
+    contrastive_weight = cfg.hp("contrastive_weight", 0.05) # Min
+    contrastive_max = cfg.hp("contrastive_max", None) # Max for schedule, None for fixed
+    contrastive_warmup = cfg.hp("contrastive_warmup", 0.05)
     lr = cfg.hp("lr", 1e-3)
+    lr_min = cfg.hp("lr_min", 0.0)
+    lr_warmup = cfg.hp("lr_warmup", 0.05)
     batch_size = cfg.hp("batch_size", 256)
 
+    logger.info("Scaler for mixed precision training: {}".format(mixed_prec))
+    scaler = torch.cuda.amp.GradScaler(enabled=((device=="cuda") and mixed_prec))
+
     # Load and split
-    feature_block, label_block = load_data(data_path, map_location=device)
+    if test_mode:
+        num_events = int(0.10 * cfg_data.get("nevents_per_class") * cfg_data.get_file_label_map().__len__())
+        logger.info("Test mode enabled: using only 10% of the data for training and validation.")
+        logger.info(f"Number of events: {num_events} (10% of total)")
+
+    feature_block, label_block = load_data(
+        data_path, 
+        map_location="cpu", # load on CPU and move to GPU in DataLoader to avoid GPU memory issues
+        max_events=num_events if test_mode else -1,
+    )
     X_tr, y_tr, X_val, y_val, _, _ = make_train_val_split(feature_block, label_block, val_size=val_split)
+    assert X_tr.device.type == "cpu"
+    assert y_tr.device.type == "cpu"
 
     # Log num classes
     num_classes = int(label_block.max().item()) + 1
@@ -83,11 +103,13 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config):
         X_tr, y_tr, X_val, y_val, device=device, batch_size=batch_size, pfcands=pfcands
     )
 
-    preproc = PFPreProcessor(norm_constants).to(device) if pfcands else PUPPIPreProcessor(norm_constants).to(device)
+    preproc_class = getattr(importlib.import_module("embedding.preprocs"), preproc_type)
+    preproc = preproc_class(norm_constants).to(device)
+    
     encoder = TransformerEncoder(
-        preproc.num_features,
-        embed_size, 
-        latent_dim, 
+        num_features=preproc.num_features,
+        embed_size=embed_size, 
+        latent_dim=latent_dim, 
         num_heads=num_heads,
         num_layers=num_layers,
         linear_dim=linear_dim, 
@@ -100,7 +122,9 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config):
 
     class_weights = compute_class_weights(label_block, setting=class_weights_setting).to(device)
     ce_loss_fn = nn.CrossEntropyLoss(weight=class_weights)
-    criterion = InfoNCELoss(temperature=infonce_temp)
+
+    contrast_loss_class = getattr(importlib.import_module("embedding.loss"), contrast_loss)
+    criterion = contrast_loss_class(temperature=contrast_temp)
 
     optimizer = torch.optim.Adam(
         list(encoder.parameters()) + 
@@ -112,34 +136,66 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config):
     # Scheduler based on TRAIN steps
     steps_per_epoch = len(train_loader)
     total_steps = num_epochs * steps_per_epoch
-    warmup_steps = int(0.05 * total_steps)
-    scheduler = cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps)
+    warmup_steps = int(lr_warmup * total_steps)
+    scheduler = cosine_schedule_with_warmup(
+        optimizer, 
+        warmup_steps, 
+        total_steps,
+        lr=lr, # max present => scheduled, otherwise use lr_max as fixed min
+        lr_min=lr_min
+    )
+
+    # Scheduler for contrastive weight
+    if contrastive_max is not None:
+        contrastive_warmup_steps = int(contrastive_warmup * total_steps)
+        contrastive_schedule = cosine_constrastive_schedule(
+            weight_min = contrastive_weight,
+            weight_max = contrastive_max,
+            warmup_steps = contrastive_warmup_steps,
+            total_steps = total_steps
+        )
 
     best_val = float("inf")
     es = EarlyStopping(patience=patience, mode="min", min_delta=0.0)
 
     model_path = os.path.join(os.getcwd(), "checkpoints", f"{cfg.get_model_name()}_encoder_{timestamp}.pth")
 
+    logger.info(f"Starting training for {num_epochs} epochs.")
     for epoch in range(num_epochs):
         tr = train_epoch(
-            encoder, projector, classifier,
-            ce_loss_fn, criterion,
-            train_loader, norm_constants, device,
-            optimizer, scheduler, contrastive_weight=contrastive_weight,
-            pairwise=pairwise
+            encoder, 
+            projector, 
+            classifier,
+            ce_loss_fn, 
+            criterion,
+            train_loader, 
+            norm_constants, 
+            device,
+            optimizer, 
+            scheduler=scheduler, 
+            contrastive_weight=contrastive_weight if contrastive_max is None else contrastive_schedule,
+            pairwise=pairwise, 
+            num_classes=num_classes,
+            scaler=scaler
         )
         va = validate_epoch(
-            encoder, projector, classifier,
-            ce_loss_fn, criterion,
-            val_loader, norm_constants, device,
-            contrastive_weight=contrastive_weight,
-            pairwise=pairwise
+            encoder, 
+            projector, 
+            classifier,
+            ce_loss_fn, 
+            criterion,
+            val_loader, 
+            norm_constants, 
+            device,
+            contrastive_weight=contrastive_weight if contrastive_max is None else contrastive_schedule,
+            pairwise=pairwise, 
+            num_classes=num_classes
         )
 
         log_str = (
             f"Epoch {epoch+1}/{num_epochs} | "
-            f"Train: loss {tr['loss']:.6f}, InfoNCE {tr['nce']:.6f}, CrossEntropy {tr['ce']:.6f}, acc {tr['acc']:.4f} | "
-            f"Val:   loss {va['loss']:.6f}, InfoNCE {va['nce']:.6f}, CrossEntropy {va['ce']:.6f}, acc {va['acc']:.4f}"
+            f"Train: loss {tr['loss']:.6f}, Contrast {tr['contrast']:.6f}, CrossEntropy {tr['ce']:.6f}, acc {tr['acc']:.4f} | "
+            f"Val:   loss {va['loss']:.6f}, Contrast {va['contrast']:.6f}, CrossEntropy {va['ce']:.6f}, acc {va['acc']:.4f}"
         )
         logger.info(log_str)
 
@@ -161,16 +217,27 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config):
         
         run.log(
             {
+                # eval metrics
                 "Train Loss": tr["loss"],
-                "Train InfoNCE": tr["nce"],
+                "Train Constrastive": tr["contrast"],
                 "Train CrossEntropy": tr["ce"],
                 "Train Accuracy": tr["acc"],
                 "Val Loss": va["loss"],
-                "Val InfoNCE": va["nce"],
+                "Val Contrastive": va["contrast"],
                 "Val CrossEntropy": va["ce"],
                 "Val Accuracy": va["acc"],
+                # to track change in hps
+                "Learning Rate": scheduler.get_last_lr()[0],
+                "Contrastive Weight": contrastive_weight if contrastive_max is None else contrastive_schedule.get()
             }, step=epoch
         )
+
+        # log lr and contrast weight
+        current_lr = scheduler.get_last_lr()[0]
+        run.log({"Learning Rate": current_lr}, step=epoch)
+        if contrastive_max is not None:
+            current_contrastive_weight = contrastive_schedule.get()
+            run.log({"Contrastive Weight": current_contrastive_weight}, step=epoch)
 
         if es.step(va["loss"]):
             logger.info("Early stopping triggered.")
@@ -182,6 +249,7 @@ if __name__ == "__main__":
     parser.add_argument("--data_cfg", required=True, help="Path to the data config .yaml file") 
     parser.add_argument("--train_cfg", required=True, help="Path to the training config .yaml file")
     parser.add_argument("--data", required=True, help="Path to the input .pt file")
+    parser.add_argument("--test_mode", action="store_true", help="If set, runs training with only 10 percent of the data.")
     args = parser.parse_args()
 
     tr_cfg = train_config(args.train_cfg)
@@ -193,4 +261,4 @@ if __name__ == "__main__":
     logger.info(f"Using data processing config file: {args.data_cfg}")
     logger.info(f"Entire data processing config: {data_cfg.get_entire_cfg()}")
 
-    main(args.data, tr_cfg, data_cfg)
+    main(args.data, tr_cfg, data_cfg, test_mode=args.test_mode)

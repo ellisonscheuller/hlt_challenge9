@@ -347,9 +347,8 @@ def main(cfg: data_config, overwrite: bool = False):
     else:
         # All classes mixed in one file
         full_fname = out_path / f"{output_prefix}.pt"
-        if not overwrite:
-            if full_fname.exists():
-                raise FileExistsError(f"Output file with prefix {output_prefix}.pt already exists in {os.fspath(out_path)}. Use --overwrite to overwrite.")
+        if not overwrite and full_fname.exists():
+            raise FileExistsError(f"Output file with prefix {output_prefix}.pt already exists in {os.fspath(out_path)}. Use --overwrite to overwrite.")
         torch.save(full_tensor, os.fspath(full_fname))
 
 if __name__ == "__main__":

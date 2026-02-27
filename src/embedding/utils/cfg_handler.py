@@ -38,7 +38,7 @@ class train_config:
 
     def hp(self, key: str, default=None):
         """
-        Sweer-aware hyperparameter getter.
+        Sweep-aware hyperparameter getter.
         Priority:
         1. wandb.config
         2. config file hyperparameters
