@@ -86,7 +86,7 @@ def train_epoch(
     One training epoch. Mirrors current logic, returns averaged metrics.
     """
 
-    encoder.train(); projector.train(); classifier.train()
+    encoder.train(); projector.train(); classifier.train(); preproc.train()
 
     total_loss = total_contrast = total_ce = 0.0
     count = 0
@@ -162,7 +162,7 @@ def validate_epoch(
     """
     Validation pass (no grads). Returns averaged metrics.
     """
-    encoder.eval(); projector.eval(); classifier.eval()
+    encoder.eval(); projector.eval(); classifier.eval(); preproc.eval()
 
     total_loss = total_contrast = total_ce = 0.0
     correct = count = 0

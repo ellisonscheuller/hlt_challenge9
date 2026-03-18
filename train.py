@@ -50,6 +50,7 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bo
     pfcands = cfg_data.get("pfcands", True)
     contrast_loss = cfg.hp("contrast_loss", "InfoNCELoss")
     preproc_type = cfg.get_trdata_cfg("preproc_type", "PFPreProcessor")
+    augmentation = cfg.hp("augmentation", False) # TODO
     mixed_prec = cfg.hp("mixed_prec", False)
 
     # Sweepable
@@ -104,8 +105,8 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bo
     )
 
     preproc_class = getattr(importlib.import_module("embedding.preprocs"), preproc_type)
-    preproc = preproc_class(norm_constants).to(device)
     
+    preproc = preproc_class(norm_constants).to(device).train()
     encoder = TransformerEncoder(
         num_features=preproc.num_features,
         embed_size=embed_size, 
