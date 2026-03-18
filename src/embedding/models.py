@@ -149,6 +149,17 @@ class TransformerEncoderBlock(nn.Module):
         return src
 
 class TransformerEncoder(nn.Module):
+    """
+    Transformer encoder dimension parameters:
+    - num_features: input feature dimension
+    - embed_size: dimension of the token embeddings and the CLS token
+    - latent_dim: dimension of the output latent representation (after bottleneck)
+    - num_heads: number of attention heads per layer
+    - num_layers: number of transformer layers
+    - linear_dim: if specified, use linear attention with this projection dimension
+    - num_tokens: if using linear attention, the maximum number of tokens (including CLS) for projection
+    - pairwise: whether to use pairwise bias in attention layers (requires pairwise_feats input); resource intensive!
+    """
     def __init__(
             self, 
             num_features: int, 
@@ -158,7 +169,6 @@ class TransformerEncoder(nn.Module):
             num_layers: int = 4,
             linear_dim: Union[int, None] = None,
             num_tokens: Union[int, None] = None,
-            pre_processor: Union[nn.Module, None] = None,
             pairwise: bool = False,
         ):
         super().__init__()
@@ -178,11 +188,9 @@ class TransformerEncoder(nn.Module):
         self.cls_token = nn.Parameter(torch.randn(1, 1, embed_size))
         self.bottleneck = nn.Linear(embed_size, latent_dim)
         self.pairwise = pairwise # bool
-        self.pre_processor = pre_processor
 
     def forward(self, x: torch.Tensor, pairwise_feats: Union[None, torch.Tensor] = None, mask: Union[None, torch.Tensor] = None):
         B, N, F = x.shape
-        x = self.pre_processor(x) if self.pre_processor is not None else x # [B, N, F]
         x = self.input_proj(x) # [B, N, E]
 
         cls_tokens = self.cls_token.expand(B, -1, -1)

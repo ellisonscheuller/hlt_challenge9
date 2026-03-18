@@ -78,7 +78,7 @@ def train_epoch(
     encoder, projector, classifier,
     ce_loss_fn, contrastive_loss,  # contrastive_loss =  InfoNCE (supervised) or SSL loss
     train_loader, norm_constants, device,
-    optimizer, scheduler=None, contrastive_weight=0.05,
+    optimizer, preproc, scheduler=None, contrastive_weight=0.05,
     pairwise=False, num_classes=4,
     scaler=None
 ):
@@ -110,6 +110,7 @@ def train_epoch(
         optimizer.zero_grad()
 
         with torch.cuda.amp.autocast(enabled=use_amp):
+            x = preproc(x)
             latent = encoder(x, delta_r, mask)
             embeddings = F.normalize(projector(latent), dim=1)
 
@@ -154,7 +155,7 @@ def train_epoch(
 def validate_epoch(
     encoder, projector, classifier,
     ce_loss_fn, contrastive_loss,
-    val_loader, norm_constants, device,
+    val_loader, norm_constants, device, preproc,
     contrastive_weight=0.05,
     pairwise=False, num_classes=4
 ):
@@ -169,7 +170,9 @@ def validate_epoch(
     class_metrics = ClassificationMetrics(num_classes)
 
     for x, mask, labels in val_loader:
-        x = x.to(device); mask = mask.to(device); labels = labels.to(device)
+        x = x.to(device)
+        mask = mask.to(device)
+        labels = labels.to(device)
 
         mask = torch.cat([
             torch.zeros(mask.size(0), 1, device=mask.device, dtype=torch.bool),
@@ -178,6 +181,7 @@ def validate_epoch(
 
         delta_r = delta_r_from_normalized(x, norm_constants) if pairwise else None
 
+        x = preproc(x)
         latent = encoder(x, delta_r, mask)
         embeddings = F.normalize(projector(latent), dim=1)
 

@@ -115,7 +115,6 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bo
         linear_dim=linear_dim, 
         num_tokens=feature_block.size(1) if linear_dim is not None else None,
         pairwise=pairwise,
-        pre_processor=preproc
     ).to(device).train()
     projector = Projector(latent_dim, proj_dim, hidden_dim=(proj_dim*4)).to(device).train()
     classifier = nn.Linear(proj_dim, num_classes).to(device).train()
@@ -171,7 +170,8 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bo
             train_loader, 
             norm_constants, 
             device,
-            optimizer, 
+            optimizer,
+            preproc,
             scheduler=scheduler, 
             contrastive_weight=contrastive_weight if contrastive_max is None else contrastive_schedule,
             pairwise=pairwise, 
@@ -187,6 +187,7 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bo
             val_loader, 
             norm_constants, 
             device,
+            preproc,
             contrastive_weight=contrastive_weight if contrastive_max is None else contrastive_schedule,
             pairwise=pairwise, 
             num_classes=num_classes
@@ -204,6 +205,7 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bo
             best_val = va["loss"]
             torch.save(
                 {
+                    "preproc": preproc.state_dict(),
                     "encoder": encoder.state_dict(),
                     "projector": projector.state_dict(),
                     "classifier": classifier.state_dict(),
