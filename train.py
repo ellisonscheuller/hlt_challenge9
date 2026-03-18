@@ -127,6 +127,7 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bo
     criterion = contrast_loss_class(temperature=contrast_temp)
 
     optimizer = torch.optim.Adam(
+        list(preproc.parameters()) +
         list(encoder.parameters()) + 
         list(projector.parameters()) + 
         list(classifier.parameters()),
