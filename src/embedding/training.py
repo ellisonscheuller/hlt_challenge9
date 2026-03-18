@@ -118,7 +118,7 @@ def train_epoch(
             loss_ce  = ce_loss_fn(logits, labels)
 
             contrast_weight_value = contrastive_weight.get() if scheduled_contrst_wght else contrastive_weight
-            loss = contrast_weight_value * loss_constrast + (1 - contrast_weight_value) * loss_ce
+            loss = contrast_weight_value * loss_constrast + loss_ce
         
         if use_amp:
             scaler.scale(loss).backward()
@@ -132,6 +132,9 @@ def train_epoch(
             scheduler.step()
         if scheduled_contrst_wght:
             contrastive_weight.step()
+
+        if torch.isnan(loss):
+            print("NaN loss detected, skipping update")
 
         bs = x.size(0)
         total_loss += loss.item() * bs

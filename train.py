@@ -26,7 +26,7 @@ formatter = logging.Formatter("%(asctime)s - %(levelname)s - %(message)s")
 file_handler.setFormatter(formatter)
 logger.addHandler(file_handler)
 
-def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bool = False):
+def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bool = False, outdir: str = "./checkpoints"):
 
     run = wandb.init(
         project="embedding_hlt", 
@@ -158,7 +158,7 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bo
     best_val = float("inf")
     es = EarlyStopping(patience=patience, mode="min", min_delta=0.0)
 
-    model_path = os.path.join(os.getcwd(), "checkpoints", f"{cfg.get_model_name()}_encoder_{timestamp}.pth")
+    model_path = os.path.join(outdir, f"{cfg.get_model_name()}_encoder_{timestamp}.pth")
 
     logger.info(f"Starting training for {num_epochs} epochs.")
     for epoch in range(num_epochs):
@@ -194,8 +194,8 @@ def main(data_path: str, cfg: train_config, cfg_data: data_config, test_mode: bo
 
         log_str = (
             f"Epoch {epoch+1}/{num_epochs} | "
-            f"Train: loss {tr['loss']:.6f}, Contrast {tr['contrast']:.6f}, CrossEntropy {tr['ce']:.6f}, acc {tr['acc']:.4f} | "
-            f"Val:   loss {va['loss']:.6f}, Contrast {va['contrast']:.6f}, CrossEntropy {va['ce']:.6f}, acc {va['acc']:.4f}"
+            f"Train: Loss {tr['loss']:.6f}, Contrast {tr['contrast']:.6f}, CrossEntropy {tr['ce']:.6f}, Acc {tr['acc']:.4f} | "
+            f"Val: Loss {va['loss']:.6f}, Contrast {va['contrast']:.6f}, CrossEntropy {va['ce']:.6f}, Acc {va['acc']:.4f}"
         )
         logger.info(log_str)
 
@@ -249,6 +249,7 @@ if __name__ == "__main__":
     parser.add_argument("--data_cfg", required=True, help="Path to the data config .yaml file") 
     parser.add_argument("--train_cfg", required=True, help="Path to the training config .yaml file")
     parser.add_argument("--data", required=True, help="Path to the input .pt file")
+    parser.add_argument("--outdir", default="./checkpoints", help="Directory to save model checkpoints and logs")
     parser.add_argument("--test_mode", action="store_true", help="If set, runs training with only 10 percent of the data.")
     args = parser.parse_args()
 
@@ -261,4 +262,4 @@ if __name__ == "__main__":
     logger.info(f"Using data processing config file: {args.data_cfg}")
     logger.info(f"Entire data processing config: {data_cfg.get_entire_cfg()}")
 
-    main(args.data, tr_cfg, data_cfg, test_mode=args.test_mode)
+    main(args.data, tr_cfg, data_cfg, test_mode=args.test_mode, outdir=args.outdir)
