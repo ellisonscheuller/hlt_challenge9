@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+from typing import Union
 from embedding.utils.data_utils import EPS
 
 class PFPreProcessor(nn.Module):
@@ -16,7 +17,7 @@ class PFPreProcessor(nn.Module):
             2    # egamma_HF, HF tower identified as an EM particle
         ]
         self.register_buffer("avail_pdgIds", torch.tensor(PDGIDs, dtype=torch.long))
-        self.num_features_cont = 6 # pt, eta, phi, dxy, dxysig, energy
+        self.num_features_cont = 5 # pt, eta, phi, dxy, dxysig
         self.num_features_disc = 2 + len(self.avail_pdgIds) # is_pf, charge(from pdgId sign), pdgId(one-hot)
         self.num_features = self.num_features_cont + self.num_features_disc
         self.batch_norm = nn.BatchNorm1d(self.num_features_cont)
@@ -35,7 +36,6 @@ class PFPreProcessor(nn.Module):
         - phi:       kept as is
         - dxy:       tanh(dxy)
         - dxysig:    kept as is
-        - energy:    log(energy / sum_energy) per event
         - charge:    derived from pdgId: +1/-1 for e, mu, pi; 0 else
         - is_pf:     kept as is (0/1)
         - pdgId:     one-hot encoded absolute pdgId from available list
@@ -60,11 +60,6 @@ class PFPreProcessor(nn.Module):
             
             dxy = torch.where(valid, dxy_raw, torch.zeros_like(dxy_raw))
             dxy[valid] = torch.tanh(dxy_raw[valid])
-            
-            energy = torch.zeros_like(pt_raw)
-            energy[valid] = torch.abs(pt_raw * torch.cosh(eta_raw))[valid]
-            energy = energy / (energy.sum(dim=-1, keepdim=True) + EPS) # E -> E fraction
-            energy[valid] = torch.log(energy[valid]) 
 
             pos = (pdgId_raw == 11) | (pdgId_raw == 13) | (pdgId_raw == 211)
             neg = (pdgId_raw == -11) | (pdgId_raw == -13) | (pdgId_raw == -211)
@@ -80,7 +75,6 @@ class PFPreProcessor(nn.Module):
                 phi_raw.unsqueeze(-1),
                 dxy.unsqueeze(-1),
                 dxysig_raw.unsqueeze(-1),
-                energy.unsqueeze(-1), # Computed
                 # Next ones NOT are not continuous, so NOT fed to batch norm layer.
                 charge.unsqueeze(-1), # Computed
                 is_pf_raw.unsqueeze(-1),
