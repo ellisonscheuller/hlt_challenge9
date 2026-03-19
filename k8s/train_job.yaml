@@ -31,6 +31,7 @@ spec:
             
             echo "Installing dependencies..."
             pip3 install .
+            pip3 install wandb
             
             echo "Starting training..."
             python3 train.py \
